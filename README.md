@@ -188,6 +188,27 @@ requests, evict fitting lanes, or relocate an incumbent just because it holds a
 lease. The workload must stay inside its budget, including models and workspace.
 This is cooperative admission, not a kernel-enforced VRAM partition.
 
+A ready shared lease becomes `idle` after 30 minutes with no attributed CUDA
+contexts on its GPU. The broker requires successful process telemetry and
+clear ownership before releasing the budget. The lease keeps its token,
+owner, and exact GPU scope while it heartbeats, and holds zero MiB in `idle`.
+An idle lease can be released without draining other owners. Discovery lists
+it under `idle_leases`. Status reports each lease's `committed_mib` and lists
+pending resumes in `lease_resume_queue`.
+Set `OLLAMA_UNIFY_SHARED_LEASE_IDLE_TIMEOUT` in the broker service environment
+to change the threshold in seconds.
+
+Before a cold reload, run `docker gpu prepare TOKEN --wait 1800`. This queues
+the existing lease for up to 30 minutes and reserves its full budget in
+`pending` when capacity becomes available. Queued resumes sharing a GPU
+are processed in arrival order. Heartbeat the lease while waiting, keep the
+workload CUDA-free until `prepare` succeeds, then load and call `ready`. The
+broker drains and unloads its own idle model lanes on its normal pool idle
+timeout. For external resident weights, the owning supervisor handles unload
+or the existing cooperative handoff. A service with a direct inference port
+must gate cold reloads on `prepare` even if `docker gpu run` already handled
+its initial startup.
+
 Use `--exclusive` for a fixed single-GPU workload that requires dedicated
 placement. Multi-GPU peer scopes remain exclusive for their lifetime, protecting
 NVLink/NCCL traffic from concurrent lane churn. Zero/omitted VRAM budgets retain

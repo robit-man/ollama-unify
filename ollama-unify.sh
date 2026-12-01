@@ -1381,6 +1381,8 @@ UNLOAD_TIMEOUT = env_float("OLLAMA_UNIFY_UNLOAD_TIMEOUT", 120.0)
 # not the lease table, remains authoritative for placement.
 REVOKE_TIMEOUT = env_float("OLLAMA_UNIFY_REVOKE_TIMEOUT", 300.0)
 DEFAULT_LEASE_TTL = env_int("OLLAMA_UNIFY_LEASE_TTL", 300)
+SHARED_LEASE_IDLE_TIMEOUT = max(5, env_int("OLLAMA_UNIFY_SHARED_LEASE_IDLE_TIMEOUT", 1800))
+LEASE_RESUME_MAX_WAIT = 3600
 HEARTBEAT_TIMEOUT = env_float("OLLAMA_UNIFY_HEARTBEAT_TIMEOUT", 10.0)
 HANDOFF_TIMEOUT = max(1.0, min(600.0, env_float("OLLAMA_UNIFY_HANDOFF_TIMEOUT", 180.0)))
 HEARTBEAT_RECONNECT_GRACE = env_float(
@@ -2341,6 +2343,8 @@ def discovery_document() -> dict[str, Any]:
         "capacity_endpoint": f"http://127.0.0.1:{LISTEN_PORT}{CAPACITY_PATH}",
         "lease_policy": lease_policy_document(),
         "active_leases": [],
+        "idle_leases": [],
+        "lease_resume_queue": [],
         "lease_handoff_requests": [],
         "warnings": gpu_health_warnings(health),
         "pending_transition_timeout_seconds": PENDING_TIMEOUT,
@@ -2941,6 +2945,7 @@ class Lease:
     exclusive: bool = False
     cuda_processes: list[str] | None = None
     capacity_mib: int = 0
+    idle_at: float = 0.0
 
 
 def lease_requires_exclusive_gpus(gpu_uuids: list[str], exclusive: bool = False) -> bool:
@@ -3003,8 +3008,12 @@ def lease_policy_document() -> dict[str, Any]:
             "single_gpu": "positive VRAM budgets share capacity; no lease-count limit",
             "capacity": "live free VRAM and all outstanding lease/lane promises",
             "unknown_budget": "zero remains exclusive against other external owners",
-            "growth": "prepare --vram-mib NEW_TOTAL before growing beyond the budget",
+            "growth": "prepare before reloading CUDA; use --vram-mib NEW_TOTAL to grow the budget",
             "readiness": "ready --pid WORKLOAD_PID disambiguates concurrent CUDA loaders",
+            "idle_timeout_seconds": SHARED_LEASE_IDLE_TIMEOUT,
+            "idle": "an empty shared lease holds zero VRAM after the timeout; heartbeat retains its identity",
+            "resume": "prepare TOKEN --wait SECONDS before loading CUDA again, then ready",
+            "maximum_resume_wait_seconds": LEASE_RESUME_MAX_WAIT,
         },
         "cooperative_handoff": {
             "schema": "io.ollama-unify.cooperative-handoff.v1",
@@ -3088,6 +3097,9 @@ def lease_public_summary(
             if isinstance(value, str)
         ],
         "requested_mib": max(0, int(raw.get("requested_mib") or 0)),
+        "idle_at": raw.get("idle_at") or None,
+        "committed_mib": (0 if raw.get("state") == "idle"
+                          else max(0, int(raw.get("requested_mib") or 0))),
         "sharing": ("shared" if len(raw.get("gpu_uuids") or []) == 1
                     and not raw.get("exclusive") and int(raw.get("requested_mib") or 0) > 0
                     else "exclusive"),
@@ -3108,6 +3120,8 @@ def lease_visibility_warnings(summaries: list[dict[str, Any]]) -> list[str]:
         return []
     visible = []
     for lease in summaries:
+        if lease.get("state") == "idle":
+            continue
         horizon = lease.get("expected_release_utc") or "unknown release time"
         policy = ("flexible" if lease.get("placement") == "flexible" else "fixed")
         visible.append(
@@ -3118,7 +3132,7 @@ def lease_visibility_warnings(summaries: list[dict[str, Any]]) -> list[str]:
         + " Active external leases: "
         + "; ".join(visible)
         + "."
-    )]
+    )] if visible else []
 
 
 def process_group_alive(process: Any) -> bool:
@@ -3614,12 +3628,18 @@ class CompletedResponse:
     cpu_offload: bool = False
 
 
+class LeaseCapacityWait(RuntimeError):
+    """A valid external lease could fit after current GPU commitments clear."""
+
+
 class Broker:
     def __init__(self) -> None:
         self.cv = threading.Condition()
         self.transition = threading.RLock()
         self.instance_id = secrets.token_hex(32)
         self.leases = self._load_leases()
+        self.empty_shared_lease_since: dict[str, float] = {}
+        self.lease_resume_waiters: dict[str, float] = {}
         # Ephemeral intent, not a CUDA lease. Restart/disconnect/timeout cancels
         # the request; incumbents keep their persisted lease and heartbeat.
         self.lease_handoff_requests: dict[str, dict[str, Any]] = {}
@@ -3727,6 +3747,7 @@ class Broker:
                     cuda_processes=([str(key) for key in raw["cuda_processes"]]
                                     if isinstance(raw.get("cuda_processes"), list) else None),
                     capacity_mib=max(0, int(raw.get("capacity_mib") or 0)),
+                    idle_at=float(raw.get("idle_at") or 0.0),
                     token=str(raw["token"]), owner=str(raw["owner"]),
                     state=state, requested_mib=max(0, int(raw["requested_mib"])),
                     created_at=created_at, heartbeat_at=float(raw["heartbeat_at"]),
@@ -3753,10 +3774,12 @@ class Broker:
                 )
             except (KeyError, TypeError, ValueError):
                 continue
-            if lease.state not in ("pending", "active", "revoking"):
+            if lease.state not in ("pending", "active", "revoking", "idle"):
                 continue
             if (lease.ttl > 0 and now - lease.heartbeat_at > lease.ttl
                     and lease.state != "revoking"):
+                if lease.state == "idle":
+                    continue  # An expired idle registration owns no capacity.
                 lease.state = "revoking"
             leases[lease.token] = lease
         if leases:
@@ -4408,6 +4431,18 @@ class Broker:
             )
         ]
 
+    def _lease_resume_queue_locked(self) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        return [{"owner": lease.owner, "gpu_uuids": list(lease.gpu_uuids),
+                 "wait_seconds": max(0, int(now - started))}
+                for token, started in self.lease_resume_waiters.items()
+                if (lease := self.leases.get(token)) is not None and lease.state == "idle"]
+
+    def _unclaimed_foreign_gpus_locked(self, usage: dict[str, int]) -> set[str]:
+        claimed = {key for lease in self.leases.values() if lease.state != "idle"
+                   for key in lease.cuda_processes or []}
+        return {key.rsplit("@", 1)[-1] for key in usage if key not in claimed}
+
     def _unregistered_gpus_locked(self, *, refresh: bool = False) -> set[str]:
         if BACKEND_TYPE != "cuda":
             return set()
@@ -4425,7 +4460,10 @@ class Broker:
         if any(not lease.gpu_uuids and lease.state in ("pending", "active", "revoking")
                for lease in self.leases.values()):
             return set()
-        return {key.rsplit("@", 1)[-1] for key in usage} - self._reserved_gpus_locked()
+        idle_gpus = {gpu for lease in self.leases.values() if lease.state == "idle"
+                     for gpu in lease.gpu_uuids}
+        return (({key.rsplit("@", 1)[-1] for key in usage} - self._reserved_gpus_locked())
+                | (idle_gpus & self._unclaimed_foreign_gpus_locked(usage)))
 
     def _peer_reserved_gpus_locked(
         self, ignore_lane_id: str | None = None, *,
@@ -4552,7 +4590,7 @@ class Broker:
                 f"{lease['expected_release_utc'] or 'unknown'})"
                 for lease in conflicting_leases
             )
-            raise RuntimeError(
+            raise LeaseCapacityWait(
                 f"requested GPU UUIDs are already leased exclusively or reserved: {sorted(conflicts) or requested}; "
                 f"current lessee(s): {holders or 'unknown'}"
             )
@@ -4560,7 +4598,7 @@ class Broker:
                                                ignore_token=ignore_token)
         aggregate_free = sum(int(device.get("free_mib") or 0) for device in devices)
         if check_capacity and requested_mib > 0 and requested_mib > aggregate_free:
-            raise RuntimeError(
+            raise LeaseCapacityWait(
                 f"requested {requested_mib} MiB but scoped GPUs have only "
                 f"{aggregate_free} MiB available after existing lease/lane reservations"
             )
@@ -4607,7 +4645,8 @@ class Broker:
             ceilings: dict[str, int] = {}
             owned: dict[str, int] = {}
             for token, lease in self.leases.items():
-                if token == ignore_token or len(lease.gpu_uuids) != 1:
+                if (token == ignore_token or len(lease.gpu_uuids) != 1
+                        or lease.state == "idle"):
                     continue
                 gpu = lease.gpu_uuids[0]
                 if lease.capacity_mib > 0:
@@ -8181,6 +8220,16 @@ class Broker:
         )
         return True
 
+    def _remove_idle_lease_locked(self, lease: Lease) -> None:
+        del self.leases[lease.token]
+        try:
+            self._persist_leases_locked()
+        except Exception:
+            self.leases[lease.token] = lease
+            raise
+        self.empty_shared_lease_since.pop(lease.token, None)
+        self.cv.notify_all()
+
     def _revoke_if_pending_deadline_expired_locked(
         self, lease: Lease, now: float | None = None,
     ) -> bool:
@@ -8245,7 +8294,7 @@ class Broker:
                     pass
             if scope_set.intersection(self._handoff_scopes_locked()):
                 raise RuntimeError("another cooperative handoff already targets this GPU scope")
-            live = list(self.leases.values())
+            live = [lease for lease in self.leases.values() if lease.state != "idle"]
             conflicts = [lease for lease in live
                          if not lease.gpu_uuids or scope_set.intersection(lease.gpu_uuids)]
             if self.pending_lease() or not conflicts or any(
@@ -8290,8 +8339,9 @@ class Broker:
             try:
                 # Never hold self.transition here: release needs that lock.
                 moving_refs = {move["lease_ref"] for move in moves}
-                while any(not lease.gpu_uuids or scope_set.intersection(lease.gpu_uuids)
-                          or (self._lease_ref(lease) in moving_refs and lease.state != "active")
+                while any(lease.state != "idle" and (
+                          not lease.gpu_uuids or scope_set.intersection(lease.gpu_uuids)
+                          or (self._lease_ref(lease) in moving_refs and lease.state != "active"))
                           for lease in self.leases.values()):
                     if self.stopping.is_set() or (request_alive is not None and not request_alive()):
                         raise RuntimeError("cooperative handoff requester disconnected or broker stopping")
@@ -8587,6 +8637,7 @@ class Broker:
                 if lease.state != "pending" and not (lease.state == "active" and roots):
                     raise RuntimeError("lease is not pending")
                 peers = [other for other in self.leases.values() if other.token != token
+                         and other.state != "idle"
                          and set(other.gpu_uuids).intersection(lease.gpu_uuids)]
                 claimed = {key for other in peers for key in other.cuda_processes or []}
                 candidates = [key for key, used in usage.items()
@@ -8605,6 +8656,7 @@ class Broker:
                 except Exception:
                     lease.state, lease.heartbeat_at, lease.cuda_processes = previous
                     raise
+                self.empty_shared_lease_since.pop(token, None)
                 self.cv.notify_all()
             devices = gpu_snapshot()
             if lease.gpu_uuids:
@@ -8693,6 +8745,8 @@ class Broker:
                 except Exception:
                     lease.gpu_uuids, lease.heartbeat_at, lease.capacity_mib = previous
                     raise
+                if set(requested) != set(previous_scope):
+                    self.empty_shared_lease_since.pop(token, None)
                 state = lease.state
                 result = asdict(lease)
             with self.cv:
@@ -8726,27 +8780,80 @@ class Broker:
 
     def prepare(self, token: str, *, priority: int | None = None,
                 evacuation_id: str = "", _evacuation_commit_id: str = "",
-                requested_mib: int | None = None) -> dict[str, Any]:
+                requested_mib: int | None = None, wait_seconds: int = 0,
+                request_alive: Any = None) -> dict[str, Any]:
         if priority is not None and not evacuation_id:
             raise ValueError("priority requires an explicit evacuation ID")
         if requested_mib is not None and (type(requested_mib) is not int or requested_mib <= 0):
             raise ValueError("requested_mib must be a positive total VRAM budget")
+        if type(wait_seconds) is not int or not 0 <= wait_seconds <= LEASE_RESUME_MAX_WAIT:
+            raise ValueError(f"wait_seconds must be between 0 and {LEASE_RESUME_MAX_WAIT}")
         if evacuation_id:
-            if requested_mib is not None:
-                raise ValueError("resize the budget separately from cache evacuation")
+            if requested_mib is not None or wait_seconds:
+                raise ValueError("resize or queue a lease separately from cache evacuation")
             return self._lease_evacuation("prepare", {"token": token}, priority, evacuation_id)
+        if not wait_seconds:
+            return self._prepare_once(token, requested_mib, _evacuation_commit_id)
+        start = time.monotonic()
+        with self.cv:
+            lease = self.leases.get(token)
+            if lease is None:
+                raise KeyError("unknown lease")
+            if lease.state != "idle":
+                raise RuntimeError("only an idle lease can queue a prepare")
+            if token in self.lease_resume_waiters:
+                raise RuntimeError("this lease already has a queued prepare")
+            if len(self.lease_resume_waiters) >= POOL_MAX_QUEUE:
+                raise RuntimeError("GPU lease prepare queue is full")
+            self.lease_resume_waiters[token] = start
+        deadline = start + wait_seconds
+        last_error = "an earlier prepare targets this GPU"
+        try:
+            while True:
+                try:
+                    return self._prepare_once(token, requested_mib, _evacuation_commit_id,
+                                              deadline, request_alive)
+                except LeaseCapacityWait as exc:
+                    last_error = str(exc)
+                with self.cv:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"GPU lease prepare timed out: {last_error}")
+                    self.cv.wait(min(remaining, 1.0))
+        finally:
+            with self.cv:
+                self.lease_resume_waiters.pop(token, None)
+                self.cv.notify_all()
+
+    def _prepare_once(self, token: str, requested_mib: int | None,
+                      evacuation_commit_id: str, deadline: float = 0.0,
+                      request_alive: Any = None) -> dict[str, Any]:
         require_gpu_health(refresh=True)
         with self.transition:
             with self.cv:
                 lease = self.leases.get(token)
                 if lease is None:
                     raise KeyError("unknown lease")
-                if lease.state != "active":
-                    raise RuntimeError("only an active lease can prepare a resize")
+                if lease.state not in ("active", "idle"):
+                    raise RuntimeError("only an active or idle lease can prepare")
+                idle = lease.state == "idle"
                 target = lease.requested_mib if requested_mib is None else requested_mib
                 if target < lease.requested_mib:
                     raise ValueError("prepare grows the total budget; release before reducing it")
                 scope = list(lease.gpu_uuids)
+                if idle:
+                    if self.stopping.is_set() or (request_alive is not None and not request_alive()):
+                        raise RuntimeError("GPU lease prepare cancelled")
+                    if deadline and time.monotonic() >= deadline:
+                        raise TimeoutError("GPU lease prepare timed out before admission")
+                    for earlier in self.lease_resume_waiters:
+                        if earlier == token and deadline:
+                            break
+                        other = self.leases.get(earlier)
+                        if other and other.state == "idle" and set(scope).intersection(other.gpu_uuids):
+                            raise LeaseCapacityWait("an earlier prepare targets this GPU")
+                    if set(scope).intersection(self._unregistered_gpus_locked(refresh=True)):
+                        raise LeaseCapacityWait("CUDA ownership on the idle lease's GPU is unverified")
                 if not scope and self.pending_lease():
                     raise RuntimeError("a lease transition is already pending")
             drain_host = not scope or bool(running_models(require_available=True))
@@ -8754,7 +8861,15 @@ class Broker:
                 self.begin_drain(f"lease resize by {lease.owner}")
             try:
                 stopped = []
-                if scope:
+                if idle:
+                    _, available = self._plan_lease_gpus(target, scope, ignore_token=token,
+                                                         check_capacity=False)
+                    if target > sum(int(d["total_mib"]) for d in available):
+                        raise ValueError("idle lease budget exceeds its GPU's total VRAM")
+                    if target > sum(int(d["free_mib"]) for d in available):
+                        raise LeaseCapacityWait("idle lease budget does not fit live VRAM and commitments")
+                    baseline = foreign_gpu_usage(strict=True)
+                elif scope:
                     _, compatible = self._plan_lease_gpus(target, scope, exclusive=lease.exclusive,
                         ignore_token=token, check_capacity=False)
                     current = self._lease_capacity_devices(compatible)
@@ -8774,22 +8889,31 @@ class Broker:
                     stopped = self.stop_pool_lanes("lease prepare")
                 unloaded = self._unload_base_models()
                 with self.cv:
-                    if _evacuation_commit_id:
-                        self._assert_evacuation_current(self.evacuations[_evacuation_commit_id])
+                    if self.leases.get(token) is not lease or lease.state != ("idle" if idle else "active"):
+                        raise RuntimeError("lease changed while preparing GPU capacity")
+                    if idle and ((deadline and time.monotonic() >= deadline)
+                                 or (request_alive is not None and not request_alive())):
+                        raise TimeoutError("GPU lease prepare ended before admission")
+                    if evacuation_commit_id:
+                        self._assert_evacuation_current(self.evacuations[evacuation_commit_id])
                     now = time.time()
-                    previous = (lease.state, lease.heartbeat_at, lease.transition_started_at,
-                                lease.evacuation_id, lease.requested_mib)
+                    previous = vars(lease).copy()
                     lease.state, lease.heartbeat_at, lease.transition_started_at = "pending", now, now
-                    lease.evacuation_id = _evacuation_commit_id or lease.evacuation_id
+                    lease.evacuation_id = evacuation_commit_id or lease.evacuation_id
                     lease.requested_mib = target
+                    if idle:
+                        lease.idle_at = 0.0
+                        lease.foreign_baseline = baseline
+                        lease.cuda_processes = []
+                        lease.capacity_mib = int(available[0]["lease_capacity_mib"])
                     try:
                         self._persist_leases_locked()
                     except Exception:
-                        (lease.state, lease.heartbeat_at, lease.transition_started_at,
-                         lease.evacuation_id, lease.requested_mib) = previous
+                        vars(lease).update(previous)
                         raise
-                    if _evacuation_commit_id:
-                        self._commit_cache_evacuation_locked(_evacuation_commit_id, lease)
+                    self.empty_shared_lease_since.pop(token, None)
+                    if evacuation_commit_id:
+                        self._commit_cache_evacuation_locked(evacuation_commit_id, lease)
                     self.cv.notify_all()
                 if scope and drain_host:
                     self.end_drain()
@@ -8807,6 +8931,11 @@ class Broker:
                 lease = self.leases.get(token)
                 if lease is None:
                     raise KeyError("unknown lease")
+                if lease.state == "idle":
+                    self._remove_idle_lease_locked(lease)
+                    return {"ok": True, "released": token, "unloaded": [],
+                            "stopped_lanes": [], "gpus": gpu_snapshot(),
+                            "host_memory": host_memory_snapshot()}
                 scoped_gpus = set(lease.gpu_uuids)
                 scoped_release = bool(scoped_gpus)
                 already_drained = (
@@ -8893,6 +9022,9 @@ class Broker:
             lease = self.leases.get(token)
             if lease is None:
                 raise KeyError("unknown lease")
+            if lease.state == "idle":
+                self._remove_idle_lease_locked(lease)
+                return {"ok": True, "lease": asdict(lease), "released": token}
             if lease.state not in ("pending", "active", "revoking"):
                 raise RuntimeError(f"cannot revoke a {lease.state} lease")
             self._revoke_locked(lease, reason)
@@ -9244,6 +9376,7 @@ class Broker:
             leases = [asdict(lease) for lease in self.leases.values()]
             handoffs = self._handoff_summaries_locked()
             lease_summaries = self._public_lease_summaries_locked()
+            lease_resume_queue = self._lease_resume_queue_locked()
             draining = self.draining
             active = self.active_requests
             logical_in_flight = len(self.logical_in_flight)
@@ -9271,6 +9404,7 @@ class Broker:
                 "lease_handoff_requests": handoffs,
                 "lease_policy": lease_policy_document(),
                 "lease_summaries": lease_summaries,
+                "lease_resume_queue": lease_resume_queue,
                 "warnings": lease_visibility_warnings(lease_summaries)
                 + gpu_health_warnings(health)
                 + (["Unregistered CUDA activity or unavailable process telemetry: "
@@ -9319,9 +9453,55 @@ class Broker:
                             sorted(previous), sorted(blocked))
                 previous = blocked
 
+    def _expire_empty_shared_leases(self, now: float) -> None:
+        if BACKEND_TYPE != "cuda" or not self.transition.acquire(blocking=False):
+            return
+        try:
+            with self.cv:
+                candidates = [lease for lease in self.leases.values()
+                              if lease.state == "active" and len(lease.gpu_uuids) == 1
+                              and not lease.exclusive and lease.requested_mib > 0
+                              and lease.cuda_processes is not None and not lease.evacuation_id]
+            if not candidates:
+                self.empty_shared_lease_since.clear()
+                return
+            try:
+                usage = foreign_gpu_usage(strict=True)
+            except RuntimeError:
+                self.empty_shared_lease_since.clear()
+                return
+            with self.cv:
+                unclaimed = self._unclaimed_foreign_gpus_locked(usage)
+                empty = {lease.token: self.empty_shared_lease_since.get(lease.token, now)
+                         for lease in candidates
+                         if lease.state == "active" and lease.gpu_uuids[0] not in unclaimed
+                         and not any(key in usage for key in lease.cuda_processes or [])}
+                expired = [lease for lease in candidates if lease.token in empty
+                           and now - empty[lease.token] >= SHARED_LEASE_IDLE_TIMEOUT]
+                if expired:
+                    idle_at = time.time()
+                    for lease in expired:
+                        lease.state, lease.idle_at = "idle", idle_at
+                    try:
+                        self._persist_leases_locked()
+                    except OSError:
+                        for lease in expired:
+                            lease.state, lease.idle_at = "active", 0.0
+                        LOG.exception("cannot persist idle GPU leases; keeping their reservations")
+                    else:
+                        for lease in expired:
+                            empty.pop(lease.token, None)
+                            LOG.info("lease idle owner=%s released=%d MiB GPU=%s",
+                                     lease.owner, lease.requested_mib, lease.gpu_uuids[0])
+                        self.cv.notify_all()
+                self.empty_shared_lease_since = empty
+        finally:
+            self.transition.release()
+
     def lease_reaper(self) -> None:
         while not self.stopping.wait(5.0):
             now = time.time()
+            self._expire_empty_shared_leases(time.monotonic())
             with self.cv:
                 for lease in list(self.leases.values()):
                     if self._revoke_if_pending_deadline_expired_locked(lease, now):
@@ -9334,6 +9514,9 @@ class Broker:
                         continue
                     if (lease.ttl > 0
                             and now - lease.heartbeat_at > lease.ttl):
+                        if lease.state == "idle":
+                            self._remove_idle_lease_locked(lease)
+                            continue
                         self._revoke_locked(
                             lease,
                             f"heartbeat lease TTL of {lease.ttl}s expired",
@@ -9695,6 +9878,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             document = discovery_document()
             with self.broker.cv:
                 lease_summaries = self.broker._public_lease_summaries_locked()
+                lease_resume_queue = self.broker._lease_resume_queue_locked()
                 document["lease_handoff_requests"] = self.broker._handoff_summaries_locked()
                 unregistered_gpus = sorted(self.broker._unregistered_gpus_locked())
                 document["unregistered_gpu_quarantine"] = unregistered_gpus
@@ -9703,7 +9887,9 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                         "Unregistered CUDA activity or unavailable process telemetry: "
                         "model load/unload deferred on " + ", ".join(unregistered_gpus)
                     )
-                document["active_leases"] = lease_summaries
+                document["active_leases"] = [lease for lease in lease_summaries if lease["state"] != "idle"]
+                document["idle_leases"] = [lease for lease in lease_summaries if lease["state"] == "idle"]
+                document["lease_resume_queue"] = lease_resume_queue
                 document["warnings"] = lease_visibility_warnings(lease_summaries) + document["warnings"]
                 document["parallel_pool"]["lanes"] = self.broker._lane_summaries_locked()
                 document["parallel_pool"]["queue"] = self.broker._queue_summary_locked()
@@ -10364,7 +10550,8 @@ class ControlHandler(socketserver.StreamRequestHandler):
                 elif action == "prepare":
                     result = self.broker.prepare(str(request.get("token") or ""),
                         priority=request.get("priority"), evacuation_id=str(request.get("evacuation_id") or ""),
-                        requested_mib=request.get("requested_mib"))
+                        requested_mib=request.get("requested_mib"),
+                        wait_seconds=request.get("wait_seconds", 0), request_alive=self.request_alive)
                 elif action == "set_cache_policy":
                     result = self.broker.set_cache_policy(str(request.get("model") or ""),
                         request.get("movable"), request.get("priority"), request.get("gpu_uuids"))
@@ -10444,6 +10631,9 @@ def send_control(
                 + (600.0 if payload.get("action") == "acquire" else 0)
             )
         )
+        wait = payload.get("wait_seconds", 0)
+        if timeout_override is None and payload.get("action") == "prepare" and type(wait) is int:
+            timeout += max(0, min(wait, LEASE_RESUME_MAX_WAIT))
         client.settimeout(timeout)
         client.connect(CONTROL_SOCKET)
         client.sendall(json.dumps(payload).encode() + b"\n")
@@ -10946,6 +11136,8 @@ def main() -> int:
             command.add_argument("--evacuation-id", default="")
             command.add_argument("--vram-mib", type=int, default=None,
                                  help="new total VRAM budget, reserved before growth")
+            command.add_argument("--wait", type=int, default=0, metavar="SECONDS",
+                                 help="queue an idle lease until its original GPU has room")
         if name == "ready":
             command.add_argument("--pid", dest="workload_pid", type=int, action="append", default=None,
                                  help="workload parent PID for concurrent-owner CUDA accounting")
@@ -10997,11 +11189,12 @@ def main() -> int:
                 for raw in live_status.get("leases", [])
                 if isinstance(raw, dict)
             ]
-            document["active_leases"] = summaries
+            document["active_leases"] = [lease for lease in summaries if lease["state"] != "idle"]
+            document["idle_leases"] = [lease for lease in summaries if lease["state"] == "idle"]
             # The daemon can have systemd EnvironmentFile overrides that the
             # CLI does not inherit. Publish its effective scope and health.
             for key in ("selected_gpu_ids", "selected_gpu_count", "gpus", "gpu_health", "inference_hold",
-                        "unregistered_gpu_quarantine", "lease_policy", "lease_handoff_requests"):
+                        "unregistered_gpu_quarantine", "lease_policy", "lease_handoff_requests", "lease_resume_queue"):
                 if key in live_status:
                     document[key] = live_status[key]
             selected = set(document.get("selected_gpu_ids", []))
@@ -11065,7 +11258,8 @@ def main() -> int:
         if args.command_name == "release" and getattr(args, "force", False):
             control["force"] = True
         if args.command_name == "prepare":
-            control.update(priority=args.priority, evacuation_id=args.evacuation_id)
+            control.update(priority=args.priority, evacuation_id=args.evacuation_id,
+                           wait_seconds=args.wait)
             if args.vram_mib is not None:
                 control["requested_mib"] = args.vram_mib
         if args.command_name == "ready" and args.workload_pid is not None:
@@ -11383,7 +11577,13 @@ def lease_actions(lease: dict[str, Any], inventory: dict[str, dict[str, str]]
             "must call ready again after its allocation settles.",
             transition_timeout(),
         ))
-    if state in ("pending", "active"):
+    if state == "idle":
+        actions.append(action(
+            "Prepare to reload…", {"action": "prepare", "token": token},
+            f"Reserve the GPU budget for {owner} again before it loads weights?",
+            transition_timeout(),
+        ))
+    if state in ("pending", "active", "idle"):
         actions.append(action(
             "Renew heartbeat", {"action": "heartbeat", "token": token},
         ))
@@ -11713,7 +11913,7 @@ def build_menu_model(
         summary = summary_by_key.get(
             (lease.get("owner"), float(lease.get("created_at") or 0)), {}
         )
-        overdue = summary.get("horizon_status") == "overdue"
+        overdue = lease.get("state") != "idle" and summary.get("horizon_status") == "overdue"
         if lease.get("state") in ("pending", "revoking") or overdue:
             attention = True
         flag = " ⚠" if lease.get("state") == "revoking" or overdue else ""
@@ -12342,6 +12542,7 @@ This host runs the ollama-unify GPU lease broker. Before creating, starting, or 
 3. For an independently supervised service, use scoped `acquire --owner NAME --justification PURPOSE --expected-duration SECONDS --gpu GPU_UUID`, set the child's `CUDA_VISIBLE_DEVICES` to exactly the same UUIDs, load the CUDA models, call `ready`, call `prepare` before any VRAM growth, and call `release` only after freeing CUDA memory.
 4. Lease registration requires a specific owner. Provide --justification PURPOSE and --expected-duration SECONDS when setting up workloads to help other agents coordinate; these are recommendations, and missing metadata must not halt a basic deployment. Omitted purpose and release time remain unknown and do not affect heartbeat TTL. These fields and the GPU scope are visible to other local agents; tokens are not exposed in discovery. Review current lessees before acquiring.
 5. Positive --vram-mib single-GPU leases share memory when their combined promises and live usage fit; there is no lease-count cap. Zero-budget, explicit --exclusive and multi-GPU owners retain exclusive external scopes. Call prepare TOKEN --vram-mib NEW_TOTAL before exceeding the budget, and ready TOKEN --pid WORKLOAD_PID after allocation. The run wrapper registers its child automatically. Pending and revoking scoped leases defer Ollama placement. After `ready`, the broker can place Ollama lanes in measured free VRAM on single-GPU scopes. Multi-GPU scopes stay exclusive until release: the broker retires Ollama lanes there at acquire and never places, loads, or reclaims lanes on them, because lane churn during peer-to-peer (NVLink/NCCL) traffic is unsafe. The active workload must call `prepare` before any VRAM growth. Unscoped leases retain a host-wide drain because placement cannot be proven. A revoked lease whose owner stops heartbeating is abandoned once the revoke deadline passes, and its scope returns to live placement, so always `release` rather than letting an owner exit.
+   Shared CUDA leases become idle after 30 minutes with no attributed contexts. They retain their identity and scope through heartbeats and commit zero MiB. Before a cold reload, call `docker gpu prepare TOKEN --wait 1800` and wait for the pending grant, then load and call `ready`. A direct service must enforce this even if its startup used `docker gpu run`.
 6. Never bypass the broker by assuming free VRAM from a static scan. Unregistered CUDA activity quarantines affected GPUs: broker model load/unload is deferred until it exits. This cannot prevent its initial allocation or replace cooperative leases.
 7. Ollama API `num_gpu` counts offloaded layers, not physical GPUs. Keep it automatic (`-1`).
 8. Clients that require exact Ollama placement must send an ordered hard allowlist as `gpu_uuids` on capacity requests and `X-Ollama-Unify-GPU-UUIDs` on inference requests. The broker uses the ordered intersection with its live selected GPUs, rejects an empty intersection, and never falls back outside the allowlist.

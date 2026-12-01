@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -75,6 +77,148 @@ class SharedBudgetTests(unittest.TestCase):
 
     def acquire(self, amount, gpu=GPUS[0], **kwargs):
         return self.broker.acquire('fixture', amount, 60, [gpu], **kwargs)['lease']['token']
+
+    def idle(self, amount, gpu=GPUS[0]):
+        token = self.acquire(amount, gpu)
+        self.broker.ready(token)
+        self.broker._expire_empty_shared_leases(1)
+        self.broker._expire_empty_shared_leases(1 + m.SHARED_LEASE_IDLE_TIMEOUT)
+        self.assertEqual(self.broker.leases[token].state, 'idle')
+        return token
+
+    def test_empty_shared_lease_times_out_even_with_heartbeat_and_retains_identity(self):
+        self.assertEqual(m.SHARED_LEASE_IDLE_TIMEOUT, 1800)
+        resident = self.acquire(15)
+        self.usage['111@' + GPUS[0]] = 10
+        self.broker.ready(resident)
+        unused = self.acquire(75)
+        self.broker.ready(unused)
+        self.broker._expire_empty_shared_leases(1)
+        self.broker.heartbeat(unused)
+        self.broker._expire_empty_shared_leases(1800)
+        with self.assertRaisesRegex(RuntimeError, 'insufficient VRAM'):
+            self.acquire(80)
+        self.broker._expire_empty_shared_leases(1801)
+        summary = m.lease_public_summary(self.broker.leases[unused])
+        self.assertEqual((summary['state'], summary['committed_mib']), ('idle', 0))
+        self.assertEqual(summary['requested_mib'], 75)
+        self.assertEqual(self.broker.leases[resident].state, 'active')
+        self.assertEqual(m.Broker().heartbeat(unused)['lease']['state'], 'idle')
+        active = self.acquire(80)
+        with self.assertRaisesRegex(RuntimeError, 'lease is not pending'):
+            self.broker.ready(unused)
+        with self.assertRaisesRegex(m.LeaseCapacityWait, 'does not fit'):
+            self.broker.prepare(unused)
+        self.assertEqual(self.broker.leases[unused].state, 'idle')
+        self.broker.release(active)
+        pending = self.broker.prepare(unused)['lease']
+        self.assertEqual((pending['token'], pending['state'], pending['requested_mib']),
+                         (unused, 'pending', 75))
+        self.assertEqual(pending['gpu_uuids'], [GPUS[0]])
+
+    def test_context_even_at_zero_mib_or_bad_telemetry_restarts_idle_clock(self):
+        token = self.acquire(30)
+        owned = '111@' + GPUS[0]
+        self.usage[owned] = 0
+        self.broker.ready(token)
+        self.broker._expire_empty_shared_leases(1)
+        self.broker._expire_empty_shared_leases(1801)
+        self.assertEqual(self.broker.leases[token].state, 'active')
+        self.usage.clear()
+        self.broker._expire_empty_shared_leases(1802)
+        with mock.patch.object(m, 'foreign_gpu_usage', side_effect=RuntimeError('bad telemetry')):
+            self.broker._expire_empty_shared_leases(3602)
+        self.broker._expire_empty_shared_leases(3603)
+        self.assertEqual(self.broker.leases[token].state, 'active')
+        self.broker._expire_empty_shared_leases(5403)
+        self.assertEqual(self.broker.leases[token].state, 'idle')
+
+    def test_unclaimed_activity_blocks_idle_and_is_quarantined_after_idle(self):
+        resident = self.acquire(15)
+        self.usage['111@' + GPUS[0]] = 10
+        self.broker.ready(resident)
+        unused = self.acquire(75)
+        self.broker.ready(unused)
+        unknown = '222@' + GPUS[0]
+        self.usage[unknown] = 0
+        self.broker._expire_empty_shared_leases(1)
+        self.broker._expire_empty_shared_leases(1801)
+        self.assertEqual(self.broker.leases[unused].state, 'active')
+        self.usage.pop(unknown)
+        self.broker._expire_empty_shared_leases(1802)
+        self.broker._expire_empty_shared_leases(3602)
+        self.assertEqual(self.broker.leases[unused].state, 'idle')
+        self.assertNotIn(GPUS[0], self.broker._unregistered_gpus_locked(refresh=True))
+        self.usage[unknown] = 0
+        self.assertIn(GPUS[0], self.broker._unregistered_gpus_locked(refresh=True))
+        with self.assertRaisesRegex(m.LeaseCapacityWait, 'ownership.*unverified'):
+            self.broker.prepare(unused)
+
+    def test_pending_exclusive_and_ambiguous_allocations_do_not_expire_as_idle(self):
+        pending = self.acquire(50)
+        exclusive = self.acquire(50, GPUS[1], exclusive=True)
+        self.broker.ready(exclusive)
+        ambiguous = self.acquire(50, GPUS[2])
+        self.broker.ready(ambiguous)
+        self.broker.leases[ambiguous].cuda_processes = None
+        self.broker._expire_empty_shared_leases(1)
+        self.broker._expire_empty_shared_leases(1801)
+        self.assertEqual([self.broker.leases[token].state for token in
+                          (pending, exclusive, ambiguous)], ['pending', 'active', 'active'])
+
+    def test_prepare_queue_admits_oldest_on_release_and_disjoint_scopes_continue(self):
+        first = self.idle(75)
+        second = self.idle(75)
+        disjoint = self.idle(75, GPUS[1])
+        borrower = self.acquire(30)
+
+        def queued_count(expected):
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                with self.broker.cv:
+                    if len(self.broker._lease_resume_queue_locked()) == expected:
+                        return
+                time.sleep(0.01)
+            self.fail(f'expected {expected} queued prepares')
+
+        with (mock.patch.object(m, 'ANON_SETTLE', 0),
+              concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor):
+            older = executor.submit(self.broker.prepare, first, wait_seconds=6)
+            queued_count(1)
+            younger = executor.submit(self.broker.prepare, second, wait_seconds=6)
+            queued_count(2)
+            self.assertEqual(self.broker.prepare(disjoint)['lease']['state'], 'pending')
+            self.assertFalse(older.done())
+            self.assertFalse(younger.done())
+            self.broker.release(borrower)
+            self.assertEqual(older.result(timeout=2)['lease']['token'], first)
+            self.assertFalse(younger.done())
+            self.broker.release(first)
+            self.assertEqual(younger.result(timeout=2)['lease']['token'], second)
+            queued_count(0)
+
+    def test_prepare_wait_timeout_does_not_reserve_unavailable_vram(self):
+        token = self.idle(75)
+        blocker = self.acquire(30)
+        with self.assertRaisesRegex(TimeoutError, 'prepare timed out'):
+            self.broker.prepare(token, wait_seconds=1)
+        self.assertEqual(self.broker.leases[token].state, 'idle')
+        self.assertEqual(self.broker.lease_resume_waiters, {})
+        self.assertEqual(self.broker.leases[blocker].state, 'pending')
+
+    def test_disconnected_queued_prepare_leaves_idle_registration(self):
+        token = self.idle(75)
+        self.acquire(30)
+        connected = threading.Event()
+        connected.set()
+        with concurrent.futures.ThreadPoolExecutor() as executor:
+            queued = executor.submit(self.broker.prepare, token, wait_seconds=3,
+                                     request_alive=connected.is_set)
+            connected.clear()
+            with self.assertRaisesRegex(RuntimeError, 'prepare cancelled'):
+                queued.result(timeout=2)
+        self.assertEqual(self.broker.leases[token].state, 'idle')
+        self.assertEqual(self.broker.lease_resume_waiters, {})
 
     def test_concurrent_pending_reservations_have_no_count_limit_and_no_overspend(self):
         def attempt(_):
@@ -250,6 +394,40 @@ class SharedBudgetTests(unittest.TestCase):
 
 
 class SharedHTTPTests(unittest.TestCase):
+    def test_daemon_resumes_parked_lease_after_managed_weights_unload(self):
+        with (mock.patch.dict(os.environ, {'OLLAMA_UNIFY_SHARED_LEASE_IDLE_TIMEOUT': '5'}),
+              p.PoolHarness(HELPER, FIXTURE_BIN, idle_timeout=3) as case):
+            token = p.control(case.socket_path, {'action': 'acquire', 'owner': 'reloadable',
+                'requested_mib': 80000, 'ttl': 60, 'gpu_uuids': [GPUS[0]]})['lease']['token']
+            p.control(case.socket_path, {'action': 'ready', 'token': token})
+
+            def public():
+                return p.http_json(case.proxy_port, 'GET', '/.well-known/ollama-unify-gpu-negotiator')[1]
+
+            p.wait_until(lambda: any(lease['state'] == 'idle' and lease['committed_mib'] == 0
+                                      for lease in public()['idle_leases']),
+                         'daemon parks empty lease', timeout=13)
+            self.assertFalse(public()['active_leases'])
+            code, capacity, _ = case.capacity(p.MODEL, gpu_uuids=[GPUS[0]])
+            self.assertEqual(code, 200, capacity)
+            lane_id = capacity['lanes'][0]['id']
+            with concurrent.futures.ThreadPoolExecutor() as executor:
+                queued = executor.submit(p.control, case.socket_path,
+                    {'action': 'prepare', 'token': token, 'wait_seconds': 10})
+                queue = p.wait_until(lambda: public()['lease_resume_queue'],
+                                     'owner visible in resume queue', timeout=2)
+                self.assertEqual(queue[0]['owner'], 'reloadable')
+                self.assertNotIn(token, json.dumps(queue))
+                outcome = queued.result(timeout=10)
+            self.assertEqual(outcome['lease']['state'], 'pending')
+            self.assertNotIn(lane_id, [lane['id'] for lane in case.status()['parallel_pool']['lanes']])
+            lifecycle = p.events(case.event_log)
+            unload = next(i for i, event in enumerate(lifecycle)
+                          if event['kind'] == 'request' and event.get('keep_alive') == 0)
+            stop = next(i for i, event in enumerate(lifecycle) if event['kind'] == 'stop')
+            self.assertLess(unload, stop)
+            p.control(case.socket_path, {'action': 'release', 'token': token})
+
     def test_shared_owners_resize_and_release_without_evicting_fitting_lane(self):
         with p.PoolHarness(HELPER,FIXTURE_BIN) as case:
             tokens=[]
