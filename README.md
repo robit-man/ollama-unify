@@ -209,6 +209,14 @@ or the existing cooperative handoff. A service with a direct inference port
 must gate cold reloads on `prepare` even if `docker gpu run` already handled
 its initial startup.
 
+Dedicated Ollama servers can use `scripts/leased-ollama-proxy.py` as the child
+of `docker gpu run`. Give the script `--binary /path/to/ollama`, `--listen`
+for the client-facing loopback address, and `--upstream` for a separate
+loopback address reserved for its backend. Use an `/api/version` readiness
+check. The proxy checks the lease before forwarding a cold request and
+registers the backend PID with `ready` once its weights are resident. Use the
+proxy address for client requests.
+
 Use `--exclusive` for a fixed single-GPU workload that requires dedicated
 placement. Multi-GPU peer scopes remain exclusive for their lifetime, protecting
 NVLink/NCCL traffic from concurrent lane churn. Zero/omitted VRAM budgets retain
