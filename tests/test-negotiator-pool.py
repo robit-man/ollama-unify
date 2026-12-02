@@ -90,6 +90,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "capabilities": next((tag.get("capabilities", ["completion"])
                                       for tag in self.server.tags
                                       if tag.get("name") == payload.get("model")), ["completion"]),
+                "parameters": next((tag.get("parameters", "") for tag in self.server.tags
+                                    if tag.get("name") == payload.get("model")), ""),
             })
             return
         with self.server.lock:

@@ -38,6 +38,7 @@ MODEL, DIGEST = p.MODEL, p.MODEL_DIGEST
 GPUS = ['GPU-large-0', 'GPU-large-1']
 HEADER = 'X-Ollama-Unify-Warm-Admission'
 CAPACITY = '/.well-known/ollama-unify-gpu-negotiator/capacity'
+SYSTEM_ONE = '/v1/systemone'
 
 
 def harness(**kwargs):
@@ -78,6 +79,117 @@ def resume(h, logical_id, certificate=None, extra=None):
     headers.update(extra or {})
     return p.http_json(h.proxy_port, 'POST', '/api/chat', None,
                        timeout=8, extra_headers=headers)
+
+
+class SystemOneAdmissionHTTPTests(unittest.TestCase):
+    def pool(self, **kwargs):
+        return harness(tags=[{
+            'name': MODEL, 'model': MODEL, 'size': 1024 ** 3,
+            'capabilities': ['decision'], 'parameters': 'num_ctx                       8192',
+        }, p.OTHER_MODEL], **kwargs)
+
+    def request(self, h, *, body=None, scope=GPUS[0], certificate=None, logical=None,
+                resume_request=False, path=SYSTEM_ONE, method='POST'):
+        headers = {}
+        if scope is not None:
+            headers['X-Ollama-Unify-GPU-UUIDs'] = scope
+        if certificate is not None:
+            headers[HEADER] = json.dumps(certificate)
+        if logical is not None:
+            headers['X-Ollama-Unify-Logical-Request-Id'] = logical
+        if resume_request:
+            headers['X-Ollama-Unify-Resume-Request'] = 'true'
+        return p.http_json(h.proxy_port, method, path, body, timeout=8, extra_headers=headers)
+
+    def proof(self, h):
+        return p.http_json(h.proxy_port, 'POST', CAPACITY, {
+            'model': MODEL, 'endpoint': SYSTEM_ONE, 'gpu_uuids': [GPUS[0]],
+            'warm_admission_proof': True,
+        })
+
+    def body(self, model=MODEL, state='a contract'):
+        return {'model': model, 'state': state, 'questions': {'q': {
+            'type': 'noul', 'instructions': 'Is the contract signed?',
+        }}}
+
+    def test_decision_capacity_proof_dispatch_and_completed_replay(self):
+        with self.pool() as h:
+            discovery = p.http_json(h.proxy_port, 'GET', '/.well-known/ollama-unify-gpu-negotiator')[1]
+            self.assertEqual(discovery['parallel_pool']['admission_protocol']['decision_endpoints'], [SYSTEM_ONE])
+            self.assertEqual(self.proof(h)[1]['reason_code'], 'warm_preflight_required')
+            self.assertEqual(p.events(h.event_log), [])
+            setup = h.capacity(MODEL, endpoint=SYSTEM_ONE, gpu_uuids=[GPUS[0]])
+            self.assertEqual(setup[0], 200, setup)
+            issued = self.proof(h)
+            self.assertEqual(issued[0], 200, issued)
+            certificate = issued[1]['warm_admission']
+            self.assertEqual(certificate['gpu_uuids'], [GPUS[0]])
+            self.assertEqual(certificate['context_length'], 8192)
+            self.assertEqual(certificate['model_digest'], DIGEST)
+            observed = issued[1]['warm_admission_lanes'][0]['native_ps']
+            self.assertEqual(observed['size'], observed['size_vram'])
+            logical = 'decision:exact-wire'
+            body = self.body(p.MODEL_WITHOUT_TAG)
+            result = self.request(h, body=body, certificate=certificate, logical=logical)
+            self.assertEqual(result[0], 200, result)
+            replay = self.request(h, scope=None, certificate=certificate, logical=logical, resume_request=True)
+            self.assertEqual(replay[:2], result[:2])
+            self.assertEqual(replay[2]['X-Ollama-Unify-Response-Replayed'], 'true')
+            routed = [event for event in p.events(h.event_log) if event['kind'] == 'request']
+            self.assertEqual([event['path'] for event in routed], ['/api/embed', SYSTEM_ONE])
+            self.assertEqual(routed[0]['input'], [])
+            self.assertEqual(routed[0]['keep_alive'], -1)
+            self.assertEqual(routed[0]['options'], {})
+            decisions = [event for event in p.events(h.event_log) if event['kind'] == 'decision']
+            self.assertEqual([(event['gpu'], event['body']) for event in decisions],
+                             [(GPUS[0], json.dumps(body))])
+            start, = [event for event in p.events(h.event_log) if event['kind'] == 'start']
+            self.assertEqual((start['vulkan'], start['vulkan_devices']), ('0', '-1'))
+
+    def test_decision_rejects_unsafe_inputs_before_claim_and_dispatch(self):
+        with self.pool() as h:
+            for path, method, status in [(SYSTEM_ONE, 'GET', 405), (SYSTEM_ONE + '/', 'POST', 405),
+                                         ('/v1/%73ystemone', 'POST', 405)]:
+                with self.subTest(path=path, method=method):
+                    self.assertEqual(self.request(h, body=self.body(), path=path, method=method)[0], status)
+            for body, scope, code in [
+                (self.body(), None, 'invalid_gpu_constraint'),
+                (self.body(), f'{GPUS[0]},GPU-unknown', 'invalid_gpu_constraint'),
+                (self.body('fixture:cloud'), GPUS[0], 'invalid_system_one_request'),
+                (self.body(p.OTHER_MODEL), GPUS[0], 'system_one_model_unsupported'),
+                ({**self.body(), 'runner': 'mlx'}, GPUS[0], 'invalid_system_one_request'),
+                ({**self.body(), 'keep_alive': 0}, GPUS[0], 'invalid_system_one_request'),
+            ]:
+                with self.subTest(code=code):
+                    failed = self.request(h, body=body, scope=scope, logical='decision:bad')
+                    self.assertEqual(failed[1]['reason_code'], code, failed)
+            self.assertEqual(h.capacity(MODEL, endpoint=SYSTEM_ONE)[1]['reason_code'], 'invalid_gpu_constraint')
+            self.assertEqual(h.capacity(p.OTHER_MODEL, endpoint=SYSTEM_ONE, gpu_uuids=[GPUS[0]])[1]['reason_code'],
+                             'system_one_model_unsupported')
+            self.assertEqual(h.status()['parallel_pool']['queue']['retained_request_bytes'], 0)
+            self.assertEqual(p.events(h.event_log), [])
+
+    def test_decision_cold_admission_does_not_publish_partial_or_wrong_gpu_residency(self):
+        for faults, reason in [({'partial_gpu_residency': True}, 'gpu_runtime_unavailable'),
+                               ({'runner_gpu_scope': [GPUS[1]]}, 'gpu_placement_unverified')]:
+            with self.subTest(faults=faults), self.pool(**faults) as h:
+                result = h.capacity(MODEL, endpoint=SYSTEM_ONE, gpu_uuids=[GPUS[0]])
+                self.assertEqual(result[1]['reason_code'], reason, result)
+                self.assertFalse(any(event['kind'] == 'decision' for event in p.events(h.event_log)))
+                self.assertEqual(self.proof(h)[1]['reason_code'], 'warm_preflight_required')
+
+    def test_cancelled_decision_is_not_replayed(self):
+        with self.pool(request_activity_ttl=0.15, request_cancel_grace=0.1) as h:
+            body = self.body(state={'mock_delay': 1.0})
+            logical = 'decision:cancelled'
+            failed = self.request(h, body=body, logical=logical)
+            self.assertIn(failed[0], (503, 504), failed)
+            p.wait_until(lambda: h.status()['active_requests'] == 0, 'decision admission release')
+            replay = self.request(h, scope=None, logical=logical, resume_request=True)
+            self.assertEqual(replay[0], 409, replay)
+            self.assertEqual(replay[1]['reason_code'], 'backend_activity_timeout')
+            self.assertEqual(len([event for event in p.events(h.event_log) if event['kind'] == 'decision']), 1)
+            self.assertEqual(h.status()['parallel_pool']['completed_responses']['entries'], 0)
 
 
 class WarmAdmissionHTTPTests(unittest.TestCase):

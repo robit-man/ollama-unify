@@ -92,12 +92,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0") or "0")
-        payload = json.loads(self.rfile.read(length) or b"{}")
+        raw_body = self.rfile.read(length)
+        payload = json.loads(raw_body or b"{}")
         model = str(payload.get("model") or "")
         emit("request", host=f"{host}:{port}", gpu=gpu, path=self.path,
              model=model, request_id=payload.get("mock_request_id"),
              options=payload.get("options") or {}, keep_alive=payload.get("keep_alive"),
              input=payload.get("input"))
+        if self.path == "/v1/systemone":
+            emit("decision", body=raw_body.decode(), gpu=gpu, pid=os.getpid())
+            state = payload["state"]
+            if isinstance(state, dict) and state.get("mock_delay"):
+                time.sleep(float(state["mock_delay"]))
+            self.send_json({"model": model, "answers": {"q": {"type": "noul", "noul": 0.83}}})
+            return
         barrier_requests = int(payload.get("mock_barrier_requests") or 0)
         if barrier_requests:
             deadline = time.monotonic() + 8
@@ -249,6 +257,8 @@ signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
 emit("start", host=f"{host}:{port}", gpu=gpu, ppid=os.getppid(),
      context_length=context_length,
+     vulkan=os.environ.get("OLLAMA_VULKAN"),
+     vulkan_devices=os.environ.get("GGML_VK_VISIBLE_DEVICES"),
      sched_spread=os.environ.get("OLLAMA_SCHED_SPREAD"),
      no_prune=os.environ.get("OLLAMA_NOPRUNE"),
      cuda_p2p=os.environ.get("GGML_CUDA_P2P"),

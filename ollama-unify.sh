@@ -969,6 +969,7 @@ import json
 import logging
 import math
 import os
+import posixpath
 import pwd
 import re
 import secrets
@@ -984,7 +985,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 def env_float(name: str, default: float) -> float:
@@ -1216,7 +1217,8 @@ def resolve_model_context_profile(model: str, match: dict | None = None) -> dict
             raise PermanentCapacityError("model context profile digest differs from installed artifact", 422,
                                          "model_context_identity_mismatch")
         tag_capabilities = match.get("capabilities")
-        if not configured and isinstance(tag_capabilities, list) and tag_capabilities and "completion" not in tag_capabilities:
+        if (not configured and isinstance(tag_capabilities, list) and tag_capabilities
+                and not any(cap in tag_capabilities for cap in ("completion", "decision"))):
             return None
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise PermanentCapacityError("model context requires an exact installed SHA-256 digest", 422,
@@ -1225,7 +1227,8 @@ def resolve_model_context_profile(model: str, match: dict | None = None) -> dict
             return cached
         metadata = backend_json("POST", "/api/show", {"model": model}, timeout=10.0)
         capabilities = metadata.get("capabilities", tag_capabilities)
-        if not configured and isinstance(capabilities, list) and capabilities and "completion" not in capabilities:
+        if (not configured and isinstance(capabilities, list) and capabilities
+                and not any(cap in capabilities for cap in ("completion", "decision"))):
             return None
         current_tags = backend_json("GET", "/api/tags", timeout=10.0).get("models", [])
         current = next((item for item in current_tags if isinstance(item, dict)
@@ -1242,13 +1245,26 @@ def resolve_model_context_profile(model: str, match: dict | None = None) -> dict
         if configured and configured["context_length"] > maximum:
             raise PermanentCapacityError("model context profile exceeds verified model context metadata", 422,
                                          "model_context_limit_unverified")
+        parameters = metadata.get("parameters", "")
+        configured_context = re.search(r"(?m)^num_ctx\s+(\d+)\s*$", parameters) if isinstance(parameters, str) else None
         context = configured["context_length"] if configured and not AUTO_MODEL_CONTEXT else maximum
         reason = "operator_model_profile" if configured and context < maximum else None
+        native_decision = isinstance(capabilities, list) and "decision" in capabilities
+        if native_decision and configured_context is not None:
+            # System One uses the installed model's options. The zero-token
+            # loader must resolve the same allocation as the first decision.
+            installed_context = int(configured_context[1])
+            context_limit = min(context, HARD_MAX_CONTEXT) if HARD_MAX_CONTEXT > 0 else context
+            if not 1 <= installed_context <= context_limit:
+                raise PermanentCapacityError("installed decision context exceeds verified limits", 422,
+                                             "model_context_limit_unverified")
+            context = installed_context
+            reason = "decision_model_context" if context < maximum else None
         if HARD_MAX_CONTEXT > 0 and context > HARD_MAX_CONTEXT:
             context, reason = HARD_MAX_CONTEXT, "operator_hard_context_limit"
         floor_mib = configured["extra_vram_mib"] if configured else 0
         fitted = CAPACITY_FIT_CONTEXTS.get(model)
-        if fitted is not None and fitted < context:
+        if fitted is not None and fitted < context and not (native_decision and configured_context is not None):
             floor_mib = context_fit_extra_mib(info, fitted, context, floor_mib)
             context, reason = fitted, "lease_capacity_fit"
         try:
@@ -1266,8 +1282,6 @@ def resolve_model_context_profile(model: str, match: dict | None = None) -> dict
                    "extra_vram_mib": max(floor_mib, memory.get("extra_vram_mib", 0)),
                    "model_digest": digest}
         RESOLVED_MODEL_CONTEXT_PROFILES[model] = profile
-        parameters = metadata.get("parameters", "")
-        configured_context = re.search(r"(?m)^num_ctx\s+(\d+)\s*$", parameters) if isinstance(parameters, str) else None
         MODEL_CONTEXT_RESOLUTIONS[model] = {
             "model_max_context": maximum, "context_length": context, "model_digest": digest,
             "source": "operator_profile" if configured else "exact_model_metadata",
@@ -1503,8 +1517,10 @@ NATIVE_MODEL_PATHS = (
     "/api/generate", "/api/chat", "/api/embed", "/api/embeddings", "/api/rerank",
 )
 EMBEDDING_PATHS = ("/api/embed", "/api/embeddings", "/v1/embeddings")
+SYSTEM_ONE_PATH = "/v1/systemone"
 INFERENCE_PATHS = NATIVE_MODEL_PATHS + (
     "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses",
+    SYSTEM_ONE_PATH,
 )
 SAFE_METADATA_REQUESTS = {
     (method, path)
@@ -1530,6 +1546,36 @@ def canonical_model_tag(model: str) -> str:
         return ""
     leaf = model.rsplit("/", 1)[-1]
     return model if ":" in leaf else f"{model}:latest"
+
+
+def system_one_model_tag(value: Any) -> str:
+    if not isinstance(value, str) or not value or value != value.strip() or value.lower().endswith(":cloud"):
+        raise PermanentCapacityError("System One requires an explicit local model tag", 400,
+                                     "invalid_system_one_request")
+    return canonical_model_tag(value)
+
+
+def read_system_one_model(body: bytes) -> str:
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (ValueError, TypeError) as exc:
+        raise PermanentCapacityError("System One requires a valid JSON body", 400,
+                                     "invalid_system_one_request") from exc
+    if (not isinstance(payload, dict) or not {"model", "state", "questions"}.issubset(payload)
+            or set(payload).difference({"model", "state", "questions", "images"})
+            or not isinstance(payload["questions"], dict) or not 1 <= len(payload["questions"]) <= 64
+            or any(not isinstance(question, dict) for question in payload["questions"].values())):
+        raise PermanentCapacityError("System One requires model, state and 1 to 64 named questions", 400,
+                                     "invalid_system_one_request")
+    return system_one_model_tag(payload["model"])
+
+
+def require_system_one_gpu(scope: tuple[str, ...] | None, cpu_offload: bool) -> None:
+    if not POOL_ENABLED:
+        raise PermanentCapacityError("System One requires the managed Ollama pool", 409, "pool_disabled")
+    if scope is None or len(scope) != 1 or cpu_offload:
+        raise PermanentCapacityError("System One requires one explicit GPU UUID and full GPU residency",
+                                     400, "invalid_gpu_constraint")
 
 
 def parse_gpu_uuid_constraint(value: Any, source: str, *, exact: bool = False) -> tuple[str, ...] | None:
@@ -2428,6 +2474,7 @@ def discovery_document() -> dict[str, Any]:
                 "warm_admission_header": WARM_ADMISSION_HEADER,
                 "warm_admission_schema": WARM_ADMISSION_SCHEMA,
                 "warm_admission_proof_only_capacity_field": "warm_admission_proof",
+                "decision_endpoints": [SYSTEM_ONE_PATH] if POOL_ENABLED else [],
                 "capacity_placements": ["auto", "exclusive_group"],
                 "exclusive_group_semantics": (
                     "explicit ordered group of at least two selected GPUs; every member "
@@ -2459,6 +2506,8 @@ def discovery_document() -> dict[str, Any]:
                     "model_context_runtime_mismatch",
                     "model_context_openai_mismatch",
                     "invalid_model_options",
+                    "invalid_system_one_request",
+                    "system_one_model_unsupported",
                     "model_context_policy_exceeded",
                     "gpu_peer_group_wait",
                     "gpu_peer_group_reserved",
@@ -3272,6 +3321,7 @@ class Lane:
     warm_runtime_identity: dict[str, Any] | None = None
     cpu_offload: bool = False
     host_reserved_mib: int = 0
+    decision: bool = False
 
     def context_profile_matches(self) -> bool:
         return self.context_profile == effective_model_context_profile(self.model)
@@ -5194,7 +5244,7 @@ class Broker:
                     or type(native["size_vram"]) is not int
                     or native["size_vram"] != native["size"]):
                 raise WarmPreflightRequired(causes=("native_gpu_residency_mismatch",))
-            if len(lane.scope) > 1:
+            if len(lane.scope) > 1 or lane.decision:
                 try:
                     observed = process_gpu_usage(lane.process)
                 except CapacityError as exc:
@@ -5441,6 +5491,24 @@ class Broker:
             {str(capability).lower() for capability in capabilities},
         )
 
+    @staticmethod
+    def require_system_one_model(model: str) -> None:
+        try:
+            metadata = backend_json("POST", "/api/show", {"model": model}, timeout=2.0)
+        except BackendHTTPError as exc:
+            if exc.status == 404:
+                raise PermanentCapacityError("System One model is not installed", 404,
+                                             "model_not_installed") from exc
+            raise CapacityError("System One model metadata is unavailable", 503,
+                                "backend_start_failed") from exc
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise CapacityError("System One model metadata is unavailable", 503,
+                                "backend_start_failed") from exc
+        capabilities = metadata.get("capabilities") if isinstance(metadata, dict) else None
+        if not isinstance(capabilities, list) or "decision" not in capabilities or metadata.get("remote_host"):
+            raise PermanentCapacityError("installed model does not advertise local native decisions", 422,
+                                         "system_one_model_unsupported")
+
     def _placement_devices(
         self, blocked: set[str], reservation_owner: str = "", *,
         reclaiming: set[str] | None = None,
@@ -5597,6 +5665,10 @@ class Broker:
                       ) -> tuple[str, dict[str, Any]]:
         # The broker owns eviction timing; native idle expiry bypasses guards.
         keep_alive = -1
+        if "decision" in capabilities:
+            # Ollama schedules empty embed input without capability checks,
+            # then returns without invoking an embedding or score operation.
+            return "/api/embed", {"model": model, "input": [], "keep_alive": keep_alive}
         model_key = canonical_model_tag(model)
         graph_batch = MODEL_CONTEXT_RESOLUTIONS.get(model_key, {}).get("graph_batch_tokens")
         if graph_batch is None and (request_path in EMBEDDING_PATHS or (
@@ -5756,6 +5828,10 @@ class Broker:
             raise CapacityError("model context identity changed after memory admission", 503,
                                 "model_context_identity_changed")
         profile = dict(profile) if profile else None
+        decision = "decision" in capabilities
+        if (request_path == SYSTEM_ONE_PATH or decision) and (not decision or not profile or cpu_offload):
+            raise PermanentCapacityError("native decisions require a verified context and full GPU residency",
+                                         422, "system_one_model_unsupported")
         lane_context = profile["context_length"] if profile else MAX_CONTEXT
         if lane_context > 0:
             env["OLLAMA_CONTEXT_LENGTH"] = str(lane_context)
@@ -5800,7 +5876,8 @@ class Broker:
                     loading=True, context_profile=profile,
                     openai_context_compatible=MODEL_CONTEXT_RESOLUTIONS.get(model, {}).get(
                         "openai_context_compatible", True),
-                    cpu_offload=cpu_offload, host_reserved_mib=host_reserved_mib)
+                    cpu_offload=cpu_offload, host_reserved_mib=host_reserved_mib,
+                    decision=decision)
         lane.triggered_by = triggered_by
         with self.cv:
             # Publish the entire reservation before warm-up can start peer
@@ -5855,17 +5932,20 @@ class Broker:
                 # Match inference's automatic fitting even when an installed
                 # Modelfile carries a historical fixed-layer override.
                 warm_payload.setdefault("options", {})["num_gpu"] = -1
-            if profile:
+            if profile and not decision:
                 warm_payload["options"]["num_ctx"] = profile["context_length"]
             require_gpu_health(refresh=True)
             self._require_safe_gpu_transition(scope, lane_id)
             LOG.info("managed lane loading id=%s gpu=%s model=%s pid=%s",
                      lane_id, gpu_uuid, model, process.pid)
             assert_managed_server_scope(process, scope, server_identity)
-            backend_json_at(
+            warm_result = backend_json_at(
                 "127.0.0.1", port, "POST", warm_path, warm_payload,
                 timeout=POOL_LOAD_TIMEOUT,
             )
+            if decision and warm_result.get("embeddings") != []:
+                raise CapacityError("native decision warm-up did not return an empty embedding receipt",
+                                    503, "backend_start_failed")
             resident = backend_json_at(
                 "127.0.0.1", port, "GET", "/api/ps", timeout=3.0
             ).get("models", [])
@@ -5899,12 +5979,12 @@ class Broker:
                 raise PermanentCapacityError(
                     f"resolved context allocation exceeds its reserved budget: observed={math.ceil(size_vram / (1024 * 1024))} MiB reserved={required_mib} MiB",
                     503, "model_context_memory_exceeded")
-            if len(scope) > 1 or cpu_offload:
+            if len(scope) > 1 or cpu_offload or decision:
                 total_size = resident_model.get("size")
                 if (isinstance(total_size, bool) or not isinstance(total_size, (int, float))
                         or total_size <= 0 or (not cpu_offload and size_vram < total_size)):
                     raise PermanentCapacityError(
-                        "split model did not become fully GPU-resident", 503,
+                        "managed model did not become fully GPU-resident", 503,
                         "gpu_runtime_unavailable")
                 if cpu_offload and math.ceil(max(0, total_size - size_vram) / (1024 * 1024)) > host_reserved_mib:
                     raise PermanentCapacityError(
@@ -7997,6 +8077,10 @@ class Broker:
 
     def prepare_managed_body(self, lane: Lane, path: str, body: bytes,
                              warm_admission: str | None = None) -> bytes:
+        if path == SYSTEM_ONE_PATH and (lane.kind != "managed" or not lane.decision
+                                        or lane.cpu_offload or len(lane.scope) != 1):
+            raise PermanentCapacityError("selected lane cannot run a scoped native decision", 422,
+                                         "system_one_model_unsupported")
         if lane.kind != "managed" or not body:
             return body
         if not lane.context_profile_matches():
@@ -9863,6 +9947,19 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle(self) -> None:
         path = self.path.split("?", 1)[0]
+        try:
+            normalized_path = posixpath.normpath("/" + unquote(urlsplit(path).path).lstrip("/"))
+        except ValueError:
+            self.close_connection = True
+            self._send_json(400, {"error": "invalid request path"})
+            return
+        system_one = path == SYSTEM_ONE_PATH
+        if (normalized_path == SYSTEM_ONE_PATH or normalized_path.startswith(SYSTEM_ONE_PATH + "/")) and (
+                not system_one or self.command != "POST"):
+            self.close_connection = True
+            self._send_capacity_failure(PermanentCapacityError("System One requires POST /v1/systemone",
+                                                               405, "invalid_system_one_request"))
+            return
         safe_metadata = (self.command, path) in SAFE_METADATA_REQUESTS
         if self.command == "GET" and path == "/.well-known/ollama-unify-gpu-negotiator":
             requested_model = parse_qs(self.path.partition("?")[2]).get("model", [""])[0]
@@ -9927,6 +10024,11 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                         "endpoint must be a supported Ollama inference path"
                     )
                 placement = parse_capacity_placement(payload.get("placement", "auto"))
+                if endpoint == SYSTEM_ONE_PATH:
+                    raw_scope = payload.get("gpu_uuids")
+                    if not isinstance(raw_scope, list) or len(raw_scope) != 1:
+                        raise PermanentCapacityError("System One requires one explicit GPU UUID",
+                                                     400, "invalid_gpu_constraint")
                 gpu_uuids = parse_gpu_uuid_constraint(
                     payload.get("gpu_uuids")
                     if "gpu_uuids" in payload else None,
@@ -9940,13 +10042,21 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                     raise ValueError("cpu_offload must be boolean")
                 if proof_only and cpu_offload:
                     raise ValueError("CPU offload cannot use a full-GPU warm certificate")
+                capacity_model = payload.get("model")
+                if endpoint == SYSTEM_ONE_PATH:
+                    require_system_one_gpu(gpu_uuids, cpu_offload)
+                    if placement != "auto":
+                        raise PermanentCapacityError("System One requires single-GPU placement", 400,
+                                                     "invalid_gpu_constraint")
+                    capacity_model = system_one_model_tag(capacity_model)
+                    self.broker.require_system_one_model(capacity_model)
                 if proof_only:
                     result = self.broker.warm_admission_proof(
-                        str(payload.get("model") or ""), parallel, gpu_uuids, placement,
+                        str(capacity_model or ""), parallel, gpu_uuids, placement,
                         client_key=self._client_reference()["key"])
                 else:
                     result = self.broker.ensure_capacity(
-                        str(payload.get("model") or ""), parallel, endpoint, gpu_uuids,
+                        str(capacity_model or ""), parallel, endpoint, gpu_uuids,
                         triggered_by=self._client_reference(),
                         placement=placement,
                         cpu_offload=cpu_offload,
@@ -9998,6 +10108,11 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 workload_class,
                 queue_policy,
             ) = self._requested_admission_controls(path)
+            if system_one and GPU_UUIDS_HEADER in self.headers:
+                values = self.headers.get_all(GPU_UUIDS_HEADER, [])
+                if len(values) != 1 or "," in values[0]:
+                    raise PermanentCapacityError("System One requires one explicit GPU UUID",
+                                                 400, "invalid_gpu_constraint")
             gpu_uuids = self._requested_gpu_uuids()
             cpu_offload = self._requested_cpu_offload()
             warm_admission = self._requested_warm_admission()
@@ -10056,6 +10171,9 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 cpu_offload = retained_request.cpu_offload
                 warm_admission = retained_request.warm_admission
             else:
+                if system_one:
+                    require_system_one_gpu(gpu_uuids, cpu_offload)
+                    model = read_system_one_model(body)
                 if warm_admission is not None:
                     try:
                         original_payload = json.loads(body)
@@ -10072,7 +10190,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 # broker then waited for capacity for a model named "" that no
                 # lane could ever serve, so the request hung until the client
                 # gave up while Ollama would have answered it.
-                if body and path in INFERENCE_PATHS:
+                if body and path in INFERENCE_PATHS and not system_one:
                     try:
                         payload = json.loads(body)
                         if isinstance(payload, dict):
@@ -10113,6 +10231,10 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                         warm_admission=warm_admission,
                         cpu_offload=cpu_offload,
                     )
+            if system_one:
+                if is_resume:
+                    require_system_one_gpu(gpu_uuids, cpu_offload)
+                self.broker.require_system_one_model(model)
             admission = self.broker.proxy_enter(
                 model, path in INFERENCE_PATHS, self._client_connected, request_id,
                 metadata_only=safe_metadata,
