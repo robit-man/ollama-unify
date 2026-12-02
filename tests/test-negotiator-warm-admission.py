@@ -2,6 +2,7 @@
 """CPU-only HTTP/proc regressions for conditional warm-lane admission."""
 import concurrent.futures
 import copy
+import http.client
 import importlib.machinery
 import importlib.util
 import json
@@ -41,9 +42,9 @@ CAPACITY = '/.well-known/ollama-unify-gpu-negotiator/capacity'
 SYSTEM_ONE = '/v1/systemone'
 
 
-def harness(**kwargs):
+def harness(max_servers=3, **kwargs):
     return p.PoolHarness(HELPER, FIXTURE_BIN, auto_model_context=True,
-                         selected_gpus=GPUS, max_servers=3, **kwargs)
+                         selected_gpus=GPUS, max_servers=max_servers, **kwargs)
 
 
 def proof(h, parallel=1):
@@ -146,6 +147,84 @@ class SystemOneAdmissionHTTPTests(unittest.TestCase):
             start, = [event for event in p.events(h.event_log) if event['kind'] == 'start']
             self.assertEqual((start['vulkan'], start['vulkan_devices']), ('0', '-1'))
 
+    def background(self, h, gpu=GPUS[0], **kwargs):
+        return p.http_json(h.proxy_port, 'POST', CAPACITY, {
+            'model': MODEL, 'endpoint': SYSTEM_ONE, 'gpu_uuids': [gpu],
+            'parallel': 1, 'allow_reclaim': False, **kwargs,
+        })
+
+    def test_background_load_packs_around_bounded_external_vram(self):
+        with self.pool() as h:
+            discovery = p.http_json(h.proxy_port, 'GET', '/.well-known/ollama-unify-gpu-negotiator')[1]
+            self.assertIs(discovery['parallel_pool']['admission_protocol']['background_decision_load'], True)
+            shared = p.control(h.socket_path, {
+                'action': 'acquire', 'owner': 'shared-fixture', 'requested_mib': 4096,
+                'ttl': 30, 'gpu_uuids': [GPUS[0]],
+            })
+            p.control(h.socket_path, {'action': 'ready', 'token': shared['lease']['token']})
+            completion = h.capacity(p.OTHER_MODEL, endpoint='/api/chat', gpu_uuids=[GPUS[0]])
+            self.assertEqual(completion[0], 200, completion)
+            loaded = self.background(h)
+            self.assertEqual(loaded[0], 200, loaded)
+            self.assertEqual(self.proof(h)[0], 200)
+            lanes = p.managed_lanes(h.status())
+            self.assertEqual({lane['model'] for lane in lanes}, {MODEL, p.OTHER_MODEL})
+            self.assertTrue(all(lane['gpu_uuids'] == [GPUS[0]] for lane in lanes))
+            self.assertFalse(any(event['kind'] == 'stop' for event in p.events(h.event_log)))
+
+    def test_background_never_displaces_resident_lane_or_exclusive_owner(self):
+        with self.pool(max_servers=1) as h:
+            completion = h.capacity(p.OTHER_MODEL, endpoint='/api/chat', gpu_uuids=[GPUS[0]])
+            self.assertEqual(completion[0], 200, completion)
+            blocked = self.background(h)
+            self.assertEqual((blocked[0], blocked[1]['reason_code']), (503, 'background_capacity_deferred'))
+            self.assertEqual([lane['id'] for lane in p.managed_lanes(h.status())], [completion[1]['lanes'][0]['id']])
+            self.assertFalse(any(event['kind'] == 'stop' for event in p.events(h.event_log)))
+        with self.pool() as h:
+            exclusive = p.control(h.socket_path, {
+                'action': 'acquire', 'owner': 'exclusive-fixture', 'requested_mib': 4096,
+                'ttl': 30, 'gpu_uuids': [GPUS[0]], 'exclusive': True,
+            })
+            p.control(h.socket_path, {'action': 'ready', 'token': exclusive['lease']['token']})
+            blocked = self.background(h)
+            self.assertEqual((blocked[0], blocked[1]['reason_code']), (503, 'background_capacity_deferred'))
+            self.assertEqual(p.events(h.event_log), [])
+            available = self.background(h, GPUS[1])
+            self.assertEqual(available[0], 200, available)
+            self.assertEqual([lane['gpu_uuids'] for lane in p.managed_lanes(h.status())], [[GPUS[1]]])
+
+    def test_background_disconnect_retires_only_unpublished_lane(self):
+        with mock.patch.dict(os.environ, {'MOCK_OLLAMA_EMPTY_EMBED_DELAY': '10'}), self.pool() as h:
+            completion = h.capacity(p.OTHER_MODEL, endpoint='/api/chat', gpu_uuids=[GPUS[0]])
+            self.assertEqual(completion[0], 200, completion)
+            conn = http.client.HTTPConnection('127.0.0.1', h.proxy_port, timeout=3)
+            try:
+                conn.request('POST', CAPACITY, body=json.dumps({
+                    'model': MODEL, 'endpoint': SYSTEM_ONE, 'gpu_uuids': [GPUS[0]],
+                    'parallel': 1, 'allow_reclaim': False,
+                }), headers={'Content-Type': 'application/json'})
+                p.wait_until(lambda: any(event.get('path') == '/api/embed'
+                                         for event in p.events(h.event_log)), 'private empty load entered')
+            finally:
+                conn.close()
+            p.wait_until(lambda: len(p.managed_lanes(h.status())) == 1,
+                         'cancelled decision load releases just its provisional reservation', timeout=2)
+            self.assertEqual(self.proof(h)[1]['reason_code'], 'warm_preflight_required')
+            self.assertEqual(p.managed_lanes(h.status())[0]['id'], completion[1]['lanes'][0]['id'])
+
+    def test_background_load_yields_to_foreground_inference_on_its_scope(self):
+        with mock.patch.dict(os.environ, {'MOCK_OLLAMA_EMPTY_EMBED_DELAY': '10'}), self.pool() as h:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                optional = executor.submit(self.background, h)
+                p.wait_until(lambda: any(event.get('path') == '/api/embed'
+                                         for event in p.events(h.event_log)), 'private empty load entered')
+                foreground = p.chat(h.proxy_port, p.OTHER_MODEL, 'needs-exact-gpu',
+                                    gpu_uuids=[GPUS[0]], timeout=8)
+                self.assertEqual(foreground[0], 200, foreground)
+                rejected = optional.result(timeout=3)
+            self.assertEqual((rejected[0], rejected[1]['reason_code']), (503, 'background_capacity_deferred'))
+            self.assertEqual([lane['model'] for lane in p.managed_lanes(h.status())], [p.OTHER_MODEL])
+
     def test_decision_rejects_unsafe_inputs_before_claim_and_dispatch(self):
         with self.pool() as h:
             for path, method, status in [(SYSTEM_ONE, 'GET', 405), (SYSTEM_ONE + '/', 'POST', 405),
@@ -164,6 +243,8 @@ class SystemOneAdmissionHTTPTests(unittest.TestCase):
                     failed = self.request(h, body=body, scope=scope, logical='decision:bad')
                     self.assertEqual(failed[1]['reason_code'], code, failed)
             self.assertEqual(h.capacity(MODEL, endpoint=SYSTEM_ONE)[1]['reason_code'], 'invalid_gpu_constraint')
+            for invalid in ({'parallel': 2}, {'allow_reclaim': 0}, {'endpoint': '/api/chat'}, {'warm_admission_proof': True}):
+                self.assertEqual(self.background(h, **invalid)[1]['reason_code'], 'invalid_capacity_request')
             self.assertEqual(h.capacity(p.OTHER_MODEL, endpoint=SYSTEM_ONE, gpu_uuids=[GPUS[0]])[1]['reason_code'],
                              'system_one_model_unsupported')
             self.assertEqual(h.status()['parallel_pool']['queue']['retained_request_bytes'], 0)

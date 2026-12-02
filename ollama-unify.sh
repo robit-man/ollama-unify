@@ -1771,7 +1771,10 @@ def clamp_request(path: str, content_type: str, body: bytes) -> bytes:
 
 def backend_json_at(host: str, port: int, method: str, path: str,
                     payload: dict[str, Any] | None = None,
-                    timeout: float = 10.0) -> dict[str, Any]:
+                    timeout: float = 10.0, *,
+                    check_active: Callable[[], None] | None = None) -> dict[str, Any]:
+    if check_active is not None:
+        check_active()
     deadline = getattr(CAPACITY_IO_DEADLINE, "deadline", None)
     if deadline is not None:
         remaining = deadline - time.monotonic()
@@ -1781,8 +1784,26 @@ def backend_json_at(host: str, port: int, method: str, path: str,
     body = None if payload is None else json.dumps(payload).encode()
     headers = {} if body is None else {"Content-Type": "application/json"}
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    watch_done = threading.Event() if check_active is not None else None
+    stopped: list[Exception] = []
     try:
         conn.request(method, path, body=body, headers=headers)
+        if watch_done is not None and conn.sock is not None:
+            backend_socket = conn.sock
+
+            def watch_capacity_client() -> None:
+                while not watch_done.wait(0.05):
+                    try:
+                        check_active()
+                    except (ClientDisconnected, BackgroundCapacityDeferred) as exc:
+                        stopped.append(exc)
+                        try:
+                            backend_socket.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        return
+
+            threading.Thread(target=watch_capacity_client, daemon=True).start()
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1810,10 +1831,20 @@ def backend_json_at(host: str, port: int, method: str, path: str,
                 if response.isclosed():
                     break
             data = b"".join(chunks)
+        if stopped:
+            raise stopped[0]
+        if check_active is not None:
+            check_active()
         if response.status >= 400:
             raise BackendHTTPError(method, path, response.status, data)
         return json.loads(data or b"{}")
+    except (OSError, http.client.HTTPException):
+        if stopped:
+            raise stopped[0] from None
+        raise
     finally:
+        if watch_done is not None:
+            watch_done.set()
         conn.close()
 
 
@@ -2475,6 +2506,7 @@ def discovery_document() -> dict[str, Any]:
                 "warm_admission_schema": WARM_ADMISSION_SCHEMA,
                 "warm_admission_proof_only_capacity_field": "warm_admission_proof",
                 "decision_endpoints": [SYSTEM_ONE_PATH] if POOL_ENABLED else [],
+                "background_decision_load": POOL_ENABLED,
                 "capacity_placements": ["auto", "exclusive_group"],
                 "exclusive_group_semantics": (
                     "explicit ordered group of at least two selected GPUs; every member "
@@ -5769,7 +5801,8 @@ class Broker:
                     reserved_mib_by_gpu: dict[str, int] | None = None,
                     expected_profile: Any = CONTEXT_PROFILE_UNSET,
                     reservation_operation: str = "", *,
-                    cpu_offload: bool = False, host_reserved_mib: int = 0) -> Lane:
+                    cpu_offload: bool = False, host_reserved_mib: int = 0,
+                    check_active: Callable[[], None] | None = None) -> Lane:
         require_inference_enabled()
         scope = (gpu_uuid,) if isinstance(gpu_uuid, str) else tuple(gpu_uuid)
         if not scope or len(set(scope)) != len(scope) or any(gpu not in SELECTED_GPUS for gpu in scope):
@@ -5842,6 +5875,8 @@ class Broker:
         capacity_deadline = getattr(CAPACITY_IO_DEADLINE, "deadline", None)
         if capacity_deadline is not None and time.monotonic() >= capacity_deadline:
             raise BackgroundCapacityDeferred("speculative cold capacity time budget expired before startup")
+        if check_active is not None:
+            check_active()
         startup_read = startup_write = None
         command = [OLLAMA_BINARY, "serve"]
         if reservation_operation:
@@ -5906,6 +5941,8 @@ class Broker:
         try:
             server_identity = managed_server_identity(process)
             while time.monotonic() < deadline:
+                if check_active is not None:
+                    check_active()
                 if process.poll() is not None:
                     raise CapacityError(
                         f"managed Ollama lane exited with status {process.returncode}"
@@ -5942,6 +5979,7 @@ class Broker:
             warm_result = backend_json_at(
                 "127.0.0.1", port, "POST", warm_path, warm_payload,
                 timeout=POOL_LOAD_TIMEOUT,
+                **({"check_active": check_active} if check_active is not None else {}),
             )
             if decision and warm_result.get("embeddings") != []:
                 raise CapacityError("native decision warm-up did not return an empty embedding receipt",
@@ -6003,6 +6041,8 @@ class Broker:
                 require_gpu_health(refresh=True)
                 self._require_safe_gpu_transition(scope, lane_id)
             with self.cv:
+                if check_active is not None:
+                    check_active()
                 allowed = self._policy_constraint_locked(model, scope)
                 if (lane.retiring or process.poll() is not None
                         or not lane.allows(allowed) or not lane.context_profile_matches()):
@@ -6012,8 +6052,10 @@ class Broker:
                 lane.loading = False
                 self.cv.notify_all()
         except Exception as exc:
-            LOG.error("managed lane load failed id=%s gpu=%s model=%s pid=%s: %s",
-                      lane_id, gpu_uuid, model, process.pid, exc)
+            cancelled = isinstance(exc, (ClientDisconnected, BackgroundCapacityDeferred))
+            LOG.log(logging.INFO if cancelled else logging.ERROR,
+                    "managed lane load failed id=%s gpu=%s model=%s pid=%s: %s",
+                    lane_id, gpu_uuid, model, process.pid, exc)
             lane.retiring = True
             lane.loading = False
             self._stop_lanes([lane], "warm-up failed")
@@ -6348,6 +6390,38 @@ class Broker:
             "public_ollama_api": f"http://127.0.0.1:{LISTEN_PORT}", "lanes": lanes,
         }
 
+    def ensure_background_decision_capacity(
+        self, model: str, gpu_uuids: tuple[str, ...], client: dict[str, str],
+        connected: Callable[[], bool],
+    ) -> dict[str, Any]:
+        """Admit an optional decision lane only when negotiated space is available."""
+        def check_active() -> None:
+            if not connected():
+                raise ClientDisconnected("background decision capacity client disconnected")
+            with self.cv:
+                if self.stopping.is_set():
+                    raise BackgroundCapacityDeferred("broker is stopping")
+                for waiter in self.waiters:
+                    if waiter.warm_admission is not None or waiter.workload_class == "background":
+                        continue
+                    try:
+                        scope = self._capacity_scope_locked(
+                            waiter.model, waiter.gpu_uuids, "auto", str((waiter.client or {}).get("key") or ""))
+                    except PermanentCapacityError:
+                        continue
+                    if scope is None or set(gpu_uuids).intersection(scope):
+                        raise BackgroundCapacityDeferred("background decision capacity yields to queued inference")
+
+        if not self.transition.acquire(blocking=False):
+            raise BackgroundCapacityDeferred("background decision capacity yields to a GPU transition")
+        try:
+            check_active()
+            return self.ensure_capacity(model, 1, SYSTEM_ONE_PATH, gpu_uuids,
+                                        triggered_by=client, allow_reclaim=False,
+                                        check_active=check_active)
+        finally:
+            self.transition.release()
+
     def ensure_capacity(
         self,
         model: str,
@@ -6356,6 +6430,7 @@ class Broker:
         gpu_uuids: tuple[str, ...] | None = None,
         triggered_by: dict[str, str] | None = None,
         *, allow_reclaim: bool = True, placement: str = "auto", cpu_offload: bool = False,
+        check_active: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         if type(cpu_offload) is not bool:
             raise PermanentCapacityError("cpu_offload must be boolean", 400, "invalid_capacity_request")
@@ -6732,6 +6807,7 @@ class Broker:
                             model, chosen_uuid, required_mib,
                             capabilities, request_path, triggered_by,
                             expected_profile=expected_profile,
+                            **({"check_active": check_active} if check_active is not None else {}),
                         ))
                 except Exception:
                     with self.cv:
@@ -10037,6 +10113,12 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 proof_only = payload.get("warm_admission_proof", False)
                 if type(proof_only) is not bool:
                     raise ValueError("warm_admission_proof must be boolean")
+                allow_reclaim = payload.get("allow_reclaim", True)
+                if type(allow_reclaim) is not bool:
+                    raise PermanentCapacityError("allow_reclaim must be boolean", 400, "invalid_capacity_request")
+                if not allow_reclaim and (endpoint != SYSTEM_ONE_PATH or proof_only or parallel != 1):
+                    raise PermanentCapacityError("allow_reclaim:false requires a System One load for one lane",
+                                                 400, "invalid_capacity_request")
                 cpu_offload = payload.get("cpu_offload", False)
                 if type(cpu_offload) is not bool:
                     raise ValueError("cpu_offload must be boolean")
@@ -10054,6 +10136,9 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                     result = self.broker.warm_admission_proof(
                         str(capacity_model or ""), parallel, gpu_uuids, placement,
                         client_key=self._client_reference()["key"])
+                elif not allow_reclaim:
+                    result = self.broker.ensure_background_decision_capacity(
+                        str(capacity_model), gpu_uuids, self._client_reference(), self._client_connected)
                 else:
                     result = self.broker.ensure_capacity(
                         str(capacity_model or ""), parallel, endpoint, gpu_uuids,
@@ -10062,6 +10147,8 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                         cpu_offload=cpu_offload,
                     )
                 self._send_json(200, result)
+            except ClientDisconnected:
+                self.close_connection = True
             except PermanentCapacityError as exc:
                 self._send_capacity_failure(exc)
             except CapacityError as exc:
