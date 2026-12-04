@@ -1137,11 +1137,120 @@ def estimate_inkling_loop_context_memory(info: dict, context: int) -> dict:
             "graph_workspace_mib": graph_mib, "graph_batch_tokens": batch_tokens}
 
 
+def estimate_qwen4_context_memory(info: dict, context: int) -> dict:
+    """Bound llama.cpp Qwen4-Exp attention, sparse indexer, and recurrent state."""
+    prefix = "qwen4exp."
+
+    def invalid(field: str) -> None:
+        raise PermanentCapacityError(f"invalid Qwen4-Exp context geometry: {field}", 422,
+                                     "model_context_memory_unverified")
+
+    def dimension(field: str, default: int | None = None) -> int:
+        value = info.get(prefix + field, default)
+        if type(value) is not int or not 1 <= value <= 2 ** 31 - 1:
+            invalid(field)
+        return value
+
+    blocks = dimension("block_count")
+    nextn = info.get(prefix + "nextn_predict_layers", 0)
+    if (type(context) is not int or not 1 <= context <= 2 ** 31 - 1
+            or type(nextn) is not int or nextn not in (0, 1) or not nextn < blocks <= 512):
+        invalid("context, block count or NextN count")
+    trunk = blocks - nextn
+
+    def layer_dimensions(field: str, default: int | None = None) -> list[int]:
+        value = info.get(prefix + field, default)
+        if type(value) is int:
+            value = [value] * blocks
+        if (not isinstance(value, list) or len(value) != blocks
+                or any(type(item) is not int or not 0 <= item <= 2 ** 31 - 1 for item in value)):
+            invalid(field)
+        return value
+
+    recurrent = info.get(prefix + "attention.recurrent_layers")
+    if recurrent is None:
+        interval = dimension("full_attention_interval", 4)
+        recurrent = [layer < trunk and (layer + 1) % interval != 0 for layer in range(blocks)]
+    if (not isinstance(recurrent, list) or len(recurrent) != blocks
+            or any(type(layer) is not bool for layer in recurrent) or any(recurrent[trunk:])):
+        invalid("attention.recurrent_layers")
+    # Ollama's ordinary GGUF chat leaves embedded NextN dormant. The native
+    # request below pins that mode, so the appended draft block owns no cache.
+    attention = [layer for layer in range(trunk) if not recurrent[layer]]
+    if not attention or not any(recurrent):
+        invalid("hybrid layer layout")
+
+    queries = layer_dimensions("attention.head_count")
+    kv_heads = layer_dimensions("attention.head_count_kv")
+    if any(not kv_heads[layer] or queries[layer] % kv_heads[layer] or queries[layer] < kv_heads[layer]
+           for layer in attention):
+        invalid("attention head counts")
+    key = dimension("attention.key_length")
+    value = dimension("attention.value_length")
+    indexer_heads = dimension("attention.indexer.head_count")
+    indexer_key = dimension("attention.indexer.key_length")
+    top_k = dimension("attention.indexer.top_k")
+    ratios = layer_dimensions("attention.compress_ratios", 0)
+    compression = max(ratios)
+    if (compression == 1 or (compression and top_k % compression)
+            or any(ratio not in (0, compression) for ratio in ratios)):
+        invalid("attention.compress_ratios")
+
+    inner = dimension("ssm.inner_size")
+    state = dimension("ssm.state_size")
+    groups = dimension("ssm.group_count")
+    convolution = dimension("ssm.conv_kernel")
+    conv_channels = inner + 2 * groups * state
+    recurrent_row = inner * state + conv_channels * (convolution - 1)
+    recurrent_bytes = sum(recurrent) * recurrent_row * 4
+
+    ple = info.get(prefix + "ple.layers", [])
+    if (not isinstance(ple, list) or len(ple) > 1
+            or any(type(layer) is not int or not 0 <= layer < trunk or not recurrent[layer] for layer in ple)):
+        invalid("ple.layers")
+    if ple:
+        kernel = dimension("ple.conv_kernel")
+        ngram = dimension("ple.ngram_size")
+        channels = dimension("hyper_connection.count") * dimension("embedding_length")
+        recurrent_bytes += 4 * channels * (kernel - 1) * ngram
+
+    # Budget f16 K/V even when q8_0 is available. The indexer keeps a
+    # separate single key head, with raw and pooled planes under compression.
+    padded_context = ((context + 255) // 256) * 256
+    kv_bytes = padded_context * 2 * (key + value) * sum(kv_heads[layer] for layer in attention)
+    indexer_bytes = padded_context * 4 * indexer_key * (2 if compression else 1) * len(attention)
+
+    # QSA selection can materialize a full-context mask, including with
+    # vision. Charge sparse layers independently and also cover dense score
+    # buffers when Flash Attention cannot run. Pin the physical batch below.
+    batch_tokens = 128
+    sparse_blocks = sum(ratios[layer] > 0 for layer in attention)
+    dense_heads = max(queries[layer] for layer in attention)
+    mask_rows = padded_context + min(padded_context, top_k) + compression
+    pooled_rows = (padded_context + compression - 1) // max(compression, 1)
+    graph_bytes = batch_tokens * (16 * padded_context * dense_heads
+                                  + sparse_blocks * (16 * mask_rows + 4 * pooled_rows * indexer_heads))
+
+    mib = 1024 ** 2
+    kv_mib = (kv_bytes + mib - 1) // mib
+    indexer_mib = (indexer_bytes + mib - 1) // mib
+    recurrent_mib = (recurrent_bytes + mib - 1) // mib
+    graph_mib = (graph_bytes + mib - 1) // mib
+    reserve = ((kv_mib + indexer_mib + recurrent_mib + graph_mib + 1024 + 255) // 256) * 256
+    return {"extra_vram_mib": reserve, "kv_cache_type": "f16", "kv_cache_mib": kv_mib,
+            "indexer_cache_mib": indexer_mib, "recurrent_state_mib": recurrent_mib,
+            "attention_blocks": len(attention),
+            "graph_workspace_mib": graph_mib, "graph_batch_tokens": batch_tokens,
+            "draft_prediction_tokens": 0}
+
+
 def estimate_model_context_memory(info: dict, context: int) -> dict:
     """Bound KV and fp32 recurrent state from the exact GGUF metadata."""
     architecture = info.get("general.architecture")
     if architecture == "inkling2_loop":
         return estimate_inkling_loop_context_memory(info, context)
+    if architecture == "qwen4exp":
+        return estimate_qwen4_context_memory(info, context)
     if not isinstance(architecture, str) or not architecture:
         raise PermanentCapacityError("model architecture is unavailable for context memory admission", 422,
                                      "model_context_memory_unverified")
@@ -1274,7 +1383,7 @@ def resolve_model_context_profile(model: str, match: dict | None = None) -> dict
             # Retain the original conservative operator contract only when
             # this exact artifact is not being grown. A small manual reserve
             # must never bypass available KV geometry or authorize growth.
-            if (architecture == "inkling2_loop" or not configured or context > configured["context_length"]
+            if (architecture in ("inkling2_loop", "qwen4exp") or not configured or context > configured["context_length"]
                     or configured["extra_vram_mib"] < math.ceil(context / 16)):
                 raise
             memory = {"memory_estimate_source": "operator_digest_bound_reserve"}
@@ -1679,8 +1788,9 @@ class BackendHTTPError(RuntimeError):
         )
 
 
-def pin_model_graph_batch(model: str, options: dict, *, is_openai: bool = False) -> None:
-    batch = MODEL_CONTEXT_RESOLUTIONS.get(model, {}).get("graph_batch_tokens")
+def pin_model_graph_options(model: str, options: dict, *, is_openai: bool = False) -> None:
+    resolution = MODEL_CONTEXT_RESOLUTIONS.get(model, {})
+    batch = resolution.get("graph_batch_tokens")
     if batch is None:
         return
     if is_openai:
@@ -1692,6 +1802,13 @@ def pin_model_graph_batch(model: str, options: dict, *, is_openai: bool = False)
             "request conflicts with the model's verified batch geometry",
             400, "invalid_model_options")
     options["num_batch"] = batch
+    draft = resolution.get("draft_prediction_tokens")
+    if draft is not None:
+        if "draft_num_predict" in options and (type(options["draft_num_predict"]) is not int
+                                               or options["draft_num_predict"] != draft):
+            raise PermanentCapacityError("request conflicts with the model's verified draft configuration",
+                                         400, "invalid_model_options")
+        options["draft_num_predict"] = draft
 
 
 def clamp_request(path: str, content_type: str, body: bytes) -> bytes:
@@ -1751,7 +1868,7 @@ def clamp_request(path: str, content_type: str, body: bytes) -> bytes:
             # The profiled lane always starts at the admitted context so a
             # smaller request cannot create a later, unaccounted VRAM growth.
             options["num_ctx"] = profile["context_length"]
-            pin_model_graph_batch(model, options, is_openai=is_openai)
+            pin_model_graph_options(model, options, is_openai=is_openai)
             if is_openai and not MODEL_CONTEXT_RESOLUTIONS.get(model, {}).get("openai_context_compatible", True):
                 raise PermanentCapacityError(
                     "OpenAI context cannot override the model's explicit num_ctx; "
@@ -5456,14 +5573,21 @@ class Broker:
                 "frequency_penalty", "stop", "mirostat", "mirostat_tau", "mirostat_eta",
                 "penalize_newline", "tfs_z", "num_ctx", "num_gpu",
             }
-            graph_batch = MODEL_CONTEXT_RESOLUTIONS.get(model, {}).get("graph_batch_tokens")
+            resolution = MODEL_CONTEXT_RESOLUTIONS.get(model, {})
+            graph_batch = resolution.get("graph_batch_tokens")
+            draft = resolution.get("draft_prediction_tokens")
             if graph_batch is not None:
                 prediction_options.add("num_batch")
+            if draft is not None:
+                prediction_options.add("draft_num_predict")
             if (not isinstance(options, dict)
                     or set(options).difference(prediction_options)
                     or ("num_batch" in options and (type(options["num_batch"]) is not int
                         or options["num_batch"] != graph_batch))
                     or (prepared and graph_batch is not None and "num_batch" not in options)
+                    or ("draft_num_predict" in options and (type(options["draft_num_predict"]) is not int
+                        or options["draft_num_predict"] != draft))
+                    or (prepared and draft is not None and "draft_num_predict" not in options)
                     or ("num_ctx" in options and (type(options["num_ctx"]) is not int
                         or options["num_ctx"] != proof["context_length"]))
                     or ("num_gpu" in options and (type(options["num_gpu"]) is not int or options["num_gpu"] != -1))
@@ -5651,10 +5775,10 @@ class Broker:
                 high = middle - 1
         return fitted
 
-    def _fit_cold_inkling_singleton(
+    def _fit_cold_graph_singleton(
         self, model: str, required_mib: int, gpu_uuids: tuple[str, ...] | None, headroom: int,
     ) -> str | None:
-        """Fit the native Inkling graph on one allowed GPU in preference order."""
+        """Fit a bounded native graph on one allowed GPU in preference order."""
         if not MODEL_CONTEXT_RESOLUTIONS.get(model, {}).get("graph_batch_tokens"):
             return None
         with self.cv:
@@ -5726,7 +5850,7 @@ class Broker:
         warm_context = profile["context_length"] if profile else MAX_CONTEXT
         if warm_context > 0:
             options["num_ctx"] = warm_context
-        pin_model_graph_batch(model_key, options)
+        pin_model_graph_options(model_key, options)
         return "/api/generate", {
             "model": model,
             "prompt": "",
@@ -6568,7 +6692,7 @@ class Broker:
                 ]
                 if (cold and parallel == 1 and selected_devices
                         and required_mib > max(int(device.get("total_mib") or 0) for device in selected_devices)):
-                    fitted_gpu = self._fit_cold_inkling_singleton(model, required_mib, gpu_uuids, headroom)
+                    fitted_gpu = self._fit_cold_graph_singleton(model, required_mib, gpu_uuids, headroom)
                     if fitted_gpu is not None:
                         with MODEL_CONTEXT_LOCK:
                             profile_data = self._model_profile(model)
@@ -8204,7 +8328,7 @@ class Broker:
                 raise PermanentCapacityError("model options must be a JSON object", 400,
                                              "invalid_model_options")
             options["num_ctx"] = prepared_context
-            pin_model_graph_batch(lane.model, options)
+            pin_model_graph_options(lane.model, options)
         if payload.get("keep_alive") == 0:
             self._require_safe_gpu_transition(lane.protected_scope, lane.lane_id)
             # Do not leave an empty backend that can reload implicitly on its

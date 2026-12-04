@@ -58,6 +58,32 @@ INKLING_INFO = {
     'inkling2_loop.loop.varying': False,
     'inkling2_loop.shortconv.l_cache': 4,
 }
+QWEN4_INFO = {'general.architecture': 'qwen4exp', **{
+    f'qwen4exp.{name}': value for name, value in {
+        'context_length': 1048576,
+        'block_count': 41,
+        'full_attention_interval': 4,
+        'nextn_predict_layers': 1,
+        'embedding_length': 2048,
+        'attention.head_count': 16,
+        'attention.head_count_kv': 2,
+        'attention.key_length': 256,
+        'attention.value_length': 256,
+        'attention.recurrent_layers': [True, True, True, False] * 10 + [False],
+        'attention.compress_ratios': [0, 0, 0, 4] * 10 + [4],
+        'attention.indexer.head_count': 4,
+        'attention.indexer.key_length': 128,
+        'attention.indexer.top_k': 2048,
+        'ssm.inner_size': 4096,
+        'ssm.state_size': 128,
+        'ssm.group_count': 16,
+        'ssm.conv_kernel': 4,
+        'ple.layers': [1],
+        'ple.conv_kernel': 4,
+        'ple.ngram_size': 3,
+        'hyper_connection.count': 4,
+    }.items()
+}}
 
 
 class ModelContextTests(unittest.TestCase):
@@ -168,6 +194,65 @@ class ModelContextTests(unittest.TestCase):
         expected = math.ceil(MAXIMUM * 32 * 8 * (2 + 2) * 34 / 1024**2)
         self.assertEqual(memory['kv_cache_mib'], expected)
 
+    def test_qwen4_budgets_attention_indexer_ple_and_graph_without_dormant_nextn(self):
+        memory = n.estimate_model_context_memory(QWEN4_INFO, 131072)
+        self.assertEqual(memory['attention_blocks'], 10)
+        self.assertEqual(memory['kv_cache_mib'], 2560)
+        self.assertEqual(memory['indexer_cache_mib'], 1280)
+        self.assertEqual(memory['recurrent_state_mib'], 64)
+        self.assertGreater(memory['graph_workspace_mib'], 4096)
+        self.assertEqual(memory['graph_batch_tokens'], 128)
+        self.assertEqual(memory['draft_prediction_tokens'], 0)
+        self.assertGreaterEqual(memory['extra_vram_mib'], sum(memory[field] for field in (
+            'kv_cache_mib', 'indexer_cache_mib', 'recurrent_state_mib', 'graph_workspace_mib')) + 1024)
+        padded = n.estimate_model_context_memory(QWEN4_INFO, 131073)
+        self.assertEqual(padded['kv_cache_mib'], 2565)
+        self.assertEqual(padded['indexer_cache_mib'], 1283)
+
+    def test_qwen4_infers_an_omitted_recurrent_mask_and_validates_explicit_geometry(self):
+        info = copy.deepcopy(QWEN4_INFO)
+        info.pop('qwen4exp.attention.recurrent_layers')
+        self.assertEqual(n.estimate_model_context_memory(info, MAXIMUM),
+                         n.estimate_model_context_memory(QWEN4_INFO, MAXIMUM))
+        info['qwen4exp.attention.compress_ratios'] = 4
+        self.assertEqual(n.estimate_model_context_memory(info, MAXIMUM),
+                         n.estimate_model_context_memory(QWEN4_INFO, MAXIMUM))
+        for key, value in (
+            ('attention.indexer.key_length', None),
+            ('attention.recurrent_layers', [True] * 41),
+            ('attention.compress_ratios', [0, 0, 0, 2] + [4] * 37),
+            ('attention.head_count_kv', [2] * 39 + [0, 2]),
+            ('nextn_predict_layers', 2),
+            ('ple.layers', [3]),
+        ):
+            with self.subTest(key=key):
+                self.info = {**QWEN4_INFO, 'qwen4exp.' + key: value}
+                n.AUTO_MODEL_CONTEXT = False
+                n.MODEL_CONTEXT_PROFILES[MODEL] = self.profile()
+                with self.assertRaises(n.PermanentCapacityError) as raised:
+                    self.broker._model_profile(MODEL)
+                self.assertEqual(raised.exception.reason_code, 'model_context_memory_unverified')
+                self.assertNotIn(MODEL, n.RESOLVED_MODEL_CONTEXT_PROFILES)
+
+    def test_qwen4_warm_and_native_options_bind_batch_and_disable_draft(self):
+        self.info = copy.deepcopy(QWEN4_INFO)
+        n.HARD_MAX_CONTEXT = MAXIMUM
+        self.broker._model_profile(MODEL)
+        path, warm = self.broker._warm_request(MODEL, {'completion'}, '/api/chat')
+        self.assertEqual(path, '/api/generate')
+        self.assertEqual(warm['options'], {
+            'num_predict': 0, 'num_ctx': MAXIMUM, 'num_batch': 128, 'draft_num_predict': 0,
+        })
+        body = n.clamp_request('/api/chat', 'application/json', json.dumps({'model': MODEL}).encode())
+        self.assertEqual(json.loads(body)['options'], {
+            'num_gpu': -1, 'num_ctx': MAXIMUM, 'num_batch': 128, 'draft_num_predict': 0,
+        })
+        for options in ({'num_batch': 256}, {'draft_num_predict': 4}, {'draft_num_predict': False}):
+            with self.subTest(options=options), self.assertRaises(n.PermanentCapacityError) as raised:
+                n.clamp_request('/api/chat', 'application/json',
+                                json.dumps({'model': MODEL, 'options': options}).encode())
+            self.assertEqual(raised.exception.reason_code, 'invalid_model_options')
+
     def test_inkling_reserves_unrolled_cache_and_bounded_attention_graph(self):
         context = INKLING_INFO['inkling2_loop.context_length']
         memory = n.estimate_model_context_memory(INKLING_INFO, context)
@@ -237,7 +322,7 @@ class ModelContextTests(unittest.TestCase):
             {'uuid': 'GPU-outside', 'free_mib': 81920},
         ]
         with mock.patch.object(self.broker, '_placement_devices', return_value=devices):
-            chosen = self.broker._fit_cold_inkling_singleton(
+            chosen = self.broker._fit_cold_graph_singleton(
                 MODEL, required, ('GPU-first', 'GPU-second'), 4096)
         self.assertEqual(chosen, 'GPU-second')
         fitted, _ = self.broker._model_profile(MODEL)
@@ -853,6 +938,41 @@ class ModelContextIntegrationTests(unittest.TestCase):
             self.assertEqual(lane['resolved_context_length'], context)
             self.assertEqual(lane['context_resolution']['limit_reason'], 'lease_capacity_fit')
             self.assertLessEqual(lane['reserved_mib'], 81920 - 4096)
+
+    def test_qwen4_cold_native_chat_fits_and_uses_the_attested_gpu_context(self):
+        p = self.pool
+        maximum = QWEN4_INFO['qwen4exp.context_length']
+        gpu_uuids = ['GPU-large-2']
+        tag = {'name': p.MODEL, 'model': p.MODEL, 'size': 37307407360,
+               'digest': DIGEST, 'capabilities': ['completion', 'vision', 'tools', 'thinking']}
+        with p.PoolHarness(HELPER, FIXTURE_BIN, auto_model_context=True,
+                           tags=[tag], model_info=QWEN4_INFO) as case:
+            headers = {'X-Ollama-Unify-GPU-UUIDs': ','.join(gpu_uuids)}
+            code, result, _ = p.http_json(case.proxy_port, 'POST', '/api/chat', {
+                'model': p.MODEL, 'stream': False, 'options': {'draft_num_predict': 4},
+            }, extra_headers=headers)
+            self.assertEqual((code, result['reason_code']), (400, 'invalid_model_options'))
+            self.assertFalse([event for event in p.events(case.event_log) if event['kind'] == 'start'])
+
+            code, result, _ = p.http_json(case.proxy_port, 'POST', '/api/chat', {
+                'model': p.MODEL, 'stream': False, 'mock_request_id': 'cold-qwen4',
+                'options': {'num_ctx': maximum},
+            }, extra_headers=headers)
+            self.assertEqual(code, 200, result)
+            code, capacity, _ = case.capacity(p.MODEL, gpu_uuids=gpu_uuids)
+            self.assertEqual(code, 200, capacity)
+            lane, = capacity['lanes']
+            context = lane['resolved_context_length']
+            self.assertGreaterEqual(context, 32768)
+            self.assertLess(context, maximum)
+            self.assertEqual(lane['gpu_uuids'], gpu_uuids)
+            self.assertEqual(lane['context_resolution']['limit_reason'], 'lease_capacity_fit')
+            self.assertLessEqual(lane['reserved_mib'], 81920 - 4096)
+            request = next(event for event in p.request_events(case.event_log)
+                           if event['request_id'] == 'cold-qwen4')
+            self.assertEqual(request['options']['num_ctx'], context)
+            self.assertEqual(request['options']['num_batch'], 128)
+            self.assertEqual(request['options']['draft_num_predict'], 0)
 
     def test_inkling_explicit_group_does_not_fit_a_single_gpu(self):
         p = self.pool
