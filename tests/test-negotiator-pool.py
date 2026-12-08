@@ -85,8 +85,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or "0")
         payload = json.loads(self.rfile.read(length) or b"{}")
         if self.path == "/api/show":
+            tag_info = next((tag.get("model_info") for tag in self.server.tags
+                             if tag.get("name") == payload.get("model")), None)
             self.send_json({
-                "model_info": self.server.model_info,
+                "model_info": tag_info if tag_info is not None else self.server.model_info,
                 "capabilities": next((tag.get("capabilities", ["completion"])
                                       for tag in self.server.tags
                                       if tag.get("name") == payload.get("model")), ["completion"]),

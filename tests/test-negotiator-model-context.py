@@ -9,6 +9,8 @@ import math
 import os
 import pathlib
 import sys
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -881,6 +883,51 @@ class OpenAIChatBridgeTests(unittest.TestCase):
         self.assertTrue(events.endswith('data: [DONE]\n\n'))
 
 
+class GpuTetrisPlannerTests(unittest.TestCase):
+    def item(self, key, kind, gpu, mib, minimum=None, destinations=('g0', 'g1', 'g2')):
+        return n.TetrisItem(key, kind, gpu, mib, mib if minimum is None else minimum, destinations)
+
+    def test_existing_room_needs_no_moves(self):
+        plan = n.plan_tetris_moves(['g0'], {'g0': 50000}, [], 40000)
+        self.assertEqual(plan['moves'], [])
+
+    def test_prefers_moving_a_lane_over_a_flexible_lease(self):
+        free = {'g0': 47091, 'g1': 9984, 'g2': 24576}
+        items = [self.item('lane:a', 'lane', 'g0', 26329, 20000),
+                 self.item('lease:c', 'lease', 'g1', 16000)]
+        plan = n.plan_tetris_moves(['g0', 'g1', 'g2'], free, items, 55521)
+        self.assertEqual(plan['gpu'], 'g0')
+        self.assertEqual([(m['key'], m['to'], m['need_mib']) for m in plan['moves']],
+                         [('lane:a', 'g2', 20000)])
+
+    def test_full_size_is_kept_when_destination_has_room(self):
+        free = {'g0': 10000, 'g1': 40000}
+        plan = n.plan_tetris_moves(['g0'], free, [self.item('lane:a', 'lane', 'g0', 30000, 8000, ('g0', 'g1'))],
+                                   35000)
+        self.assertEqual(plan['moves'][0]['need_mib'], 30000)
+
+    def test_cascade_moves_a_lease_to_make_room_for_a_lane(self):
+        free = {'g0': 20000, 'g1': 5000, 'g2': 20000}
+        items = [self.item('lane:a', 'lane', 'g0', 20000, destinations=('g1',)),
+                 self.item('lease:c', 'lease', 'g1', 16000, destinations=('g2',))]
+        plan = n.plan_tetris_moves(['g0'], free, items, 40000)
+        ordered = n.order_tetris_moves(free, plan['moves'])
+        self.assertEqual([m['key'] for m in ordered], ['lease:c', 'lane:a'])
+
+    def test_unmovable_or_ineligible_work_yields_no_plan(self):
+        free = {'g0': 20000, 'g1': 5000}
+        self.assertIsNone(n.plan_tetris_moves(
+            ['g0'], free, [self.item('lane:a', 'lane', 'g0', 20000, destinations=('g1',))], 40000))
+        self.assertIsNone(n.plan_tetris_moves(
+            ['g0'], free, [self.item('lease:c', 'lease', 'g0', 30000, destinations=())], 40000))
+
+    def test_move_limit_is_respected(self):
+        free = {'g0': 0, 'g1': 100000}
+        items = [self.item(f'lane:{i}', 'lane', 'g0', 10000, destinations=('g1',)) for i in range(4)]
+        self.assertIsNone(n.plan_tetris_moves(['g0'], free, items, 40000, max_moves=3))
+        self.assertEqual(len(n.plan_tetris_moves(['g0'], free, items, 40000, max_moves=4)['moves']), 4)
+
+
 class ModelContextIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1166,6 +1213,98 @@ class ModelContextIntegrationTests(unittest.TestCase):
                 }, extra_headers={'X-Ollama-Unify-Logical-Request-Id': 'turn:bridge'})
                 self.assertEqual(code, 400, result)
                 self.assertEqual(result['reason_code'], 'openai_bridge_unsupported_control')
+
+    def test_gpu_tetris_moves_an_idle_lane_instead_of_evicting_it(self):
+        p = self.pool
+        gib = 1024 ** 3
+        tags = [{'name': 'fixture-small:latest', 'model': 'fixture-small:latest', 'size': 20 * gib,
+                 'capabilities': ['completion']},
+                {'name': 'fixture-big:latest', 'model': 'fixture-big:latest', 'size': 60 * gib,
+                 'capabilities': ['completion']}]
+        with p.PoolHarness(HELPER, FIXTURE_BIN, max_servers=3, tags=tags, runner_vram_mib=1024) as case:
+            for gpu, mib in (('GPU-large-1', 75000), ('GPU-large-2', 50000)):
+                lease = p.control(case.socket_path, {'action': 'acquire', 'owner': 'fixed-' + gpu,
+                                                     'gpu_uuids': [gpu], 'requested_mib': mib, 'ttl': 60})['lease']
+                p.control(case.socket_path, {'action': 'ready', 'token': lease['token']})
+            code, small, _ = case.capacity('fixture-small:latest', gpu_uuids=['GPU-large-0'])
+            self.assertEqual(code, 200, small)
+            code, big, _ = case.capacity('fixture-big:latest')
+            self.assertEqual(code, 200, big)
+            placed = {lane['model']: lane['gpu_uuids'] for lane in p.managed_lanes(case.status())}
+            self.assertEqual(placed, {'fixture-small:latest': ['GPU-large-2'],
+                                      'fixture-big:latest': ['GPU-large-0']})
+            observed = p.events(case.event_log)
+            self.assertEqual(len([event for event in observed if event['kind'] == 'stop']), 1)
+            self.assertEqual(len([event for event in observed if event['kind'] == 'start']), 3)
+
+    def test_gpu_tetris_asks_a_cooperative_flexible_lease_to_relocate(self):
+        p = self.pool
+        gib = 1024 ** 3
+        tags = [{'name': 'fixture-big:latest', 'model': 'fixture-big:latest', 'size': 60 * gib,
+                 'capabilities': ['completion']}]
+        with p.PoolHarness(HELPER, FIXTURE_BIN, max_servers=3, tags=tags, runner_vram_mib=1024) as case:
+            fixed = p.control(case.socket_path, {'action': 'acquire', 'owner': 'fixed-1',
+                                                 'gpu_uuids': ['GPU-large-1'], 'requested_mib': 75000,
+                                                 'ttl': 60})['lease']
+            p.control(case.socket_path, {'action': 'ready', 'token': fixed['token']})
+            fixed2 = p.control(case.socket_path, {'action': 'acquire', 'owner': 'fixed-2',
+                                                  'gpu_uuids': ['GPU-large-2'], 'requested_mib': 40000,
+                                                  'ttl': 60})['lease']
+            p.control(case.socket_path, {'action': 'ready', 'token': fixed2['token']})
+            flexible = p.control(case.socket_path, {
+                'action': 'acquire', 'owner': 'flexible-worker', 'placement': 'flexible',
+                'gpu_uuids': ['GPU-large-0', 'GPU-large-2'], 'requested_mib': 30000, 'ttl': 60})['lease']
+            self.assertEqual(flexible['gpu_uuids'], ['GPU-large-0'])
+            p.control(case.socket_path, {'action': 'ready', 'token': flexible['token']})
+            moved = []
+
+            def cooperative_owner():
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline and not moved:
+                    beat = p.control(case.socket_path, {'action': 'heartbeat', 'token': flexible['token']})
+                    move = beat.get('relocation')
+                    if move:
+                        result = p.control(case.socket_path, {'action': 'relocate', 'token': flexible['token'],
+                                                              'handoff_id': move['handoff_id']})
+                        p.control(case.socket_path, {'action': 'ready', 'token': flexible['token']})
+                        moved.append(result['lease']['gpu_uuids'])
+                    time.sleep(0.1)
+            owner = threading.Thread(target=cooperative_owner, daemon=True)
+            owner.start()
+            code, big, _ = case.capacity('fixture-big:latest')
+            owner.join(5)
+            self.assertEqual(code, 200, big)
+            self.assertEqual(moved, [['GPU-large-2']])
+            self.assertEqual(big['lanes'][0]['gpu_uuids'], ['GPU-large-0'])
+            leases = {lease['owner']: lease['gpu_uuids'] for lease in case.status()['leases']}
+            self.assertEqual(leases['fixed-1'], ['GPU-large-1'])
+            self.assertEqual(leases['flexible-worker'], ['GPU-large-2'])
+
+    def test_gpu_tetris_shrinks_a_moved_lane_so_an_oversized_graph_model_fits(self):
+        p = self.pool
+        gib = 1024 ** 3
+        tags = [{'name': 'fixture-lane:latest', 'model': 'fixture-lane:latest', 'size': 8 * gib,
+                 'capabilities': ['completion'], 'model_info': INFO},
+                {'name': 'fixture-graph:latest', 'model': 'fixture-graph:latest', 'size': 30 * gib,
+                 'capabilities': ['completion'], 'model_info': INKLING_INFO}]
+        with p.PoolHarness(HELPER, FIXTURE_BIN, max_servers=3, tags=tags, runner_vram_mib=1024,
+                           auto_model_context=True) as case:
+            for gpu, mib in (('GPU-large-0', 20000), ('GPU-large-1', 75000), ('GPU-large-2', 60000)):
+                lease = p.control(case.socket_path, {'action': 'acquire', 'owner': 'fixed-' + gpu,
+                                                     'gpu_uuids': [gpu], 'requested_mib': mib, 'ttl': 60})['lease']
+                p.control(case.socket_path, {'action': 'ready', 'token': lease['token']})
+            code, lane, _ = case.capacity('fixture-lane:latest', gpu_uuids=['GPU-large-0'])
+            self.assertEqual(code, 200, lane)
+            self.assertEqual(lane['lanes'][0]['resolved_context_length'], MAXIMUM)
+            code, graph, _ = case.capacity('fixture-graph:latest')
+            self.assertEqual(code, 200, graph)
+            lanes = {item['model']: item for item in p.managed_lanes(case.status())}
+            self.assertEqual(lanes['fixture-graph:latest']['gpu_uuids'], ['GPU-large-0'])
+            moved = lanes['fixture-lane:latest']
+            self.assertEqual(moved['gpu_uuids'], ['GPU-large-2'])
+            self.assertLess(moved['resolved_context_length'], MAXIMUM)
+            self.assertGreaterEqual(moved['resolved_context_length'], 32768)
+            self.assertLessEqual(moved['reserved_mib'], 81920 - 3072 - 60000)
 
     def test_unknown_resource_geometry_returns_actionable_failure_without_start(self):
         p = self.pool

@@ -807,6 +807,8 @@ class ReclamationFeasibilityTests(unittest.TestCase):
                     for index, device in enumerate(self.devices)},
             }),
             mock.patch.object(n, 'host_memory_snapshot', return_value={'memavailable_mib': 1000000}),
+            # These cases pin eviction-based reclamation; GPU tetris is covered below.
+            mock.patch.object(n, 'TETRIS_MAX_MOVES', 0),
         ]
         for patch in patches:
             patch.start()
@@ -853,6 +855,17 @@ class ReclamationFeasibilityTests(unittest.TestCase):
         self.assertFalse(self.busy.retiring)
         self.assertEqual(self.stops, [])
         self.assertEqual(self.spawns, [])
+
+    def test_gpu_tetris_moves_the_idle_lane_instead_of_evicting_it(self):
+        self.required = self.busy.reserved_mib = 30000
+        self.idle.reserved_mib = 30000
+        self.devices[0]['free_mib'] = 21920
+        with mock.patch.object(n, 'TETRIS_MAX_MOVES', 3):
+            result = self.broker.ensure_capacity(p.MODEL, 2, gpu_uuids=(PAIR[0],))
+        self.assertEqual(result['admitted_parallel'], 2)
+        self.assertEqual(self.stops, [('idle-embedding', 'gpu tetris relocation to GPU-large-2')])
+        self.assertEqual(self.spawns, ['GPU-large-2', PAIR[0]])
+        self.assertIs(self.broker.lanes.get(self.busy.lane_id), self.busy)
 
     def test_preserves_embedding_when_hard_scope_cannot_fit_another_qwen(self):
         # 81920 - 42912 = 39008 on GPU 0; GPU 1 has only 42600 physical

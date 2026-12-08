@@ -1777,6 +1777,109 @@ def parse_capacity_placement(value: Any) -> str:
     return value
 
 
+# GPU "tetris": when a cold model fits no single GPU, repack movable work
+# onto other GPUs instead of waiting. Only idle single-GPU managed lanes and
+# cooperative flexible leases below TETRIS_LEASE_PRIORITY ever move; fixed,
+# multi-GPU, pending, quarantined and peer-reserved scopes are never touched.
+TETRIS_MAX_MOVES = max(0, min(4, env_int("OLLAMA_UNIFY_TETRIS_MAX_MOVES", 3)))
+TETRIS_LEASE_PRIORITY = env_int("OLLAMA_UNIFY_TETRIS_LEASE_PRIORITY", 1)
+TETRIS_MAX_ITEMS = 12
+TETRIS_LEASE_TIMEOUT = max(5.0, min(600.0, env_float("OLLAMA_UNIFY_TETRIS_LEASE_TIMEOUT", 120.0)))
+TETRIS_LEASE_COOLDOWN = 600.0
+TETRIS_LEASE_COOLDOWNS: dict[str, float] = {}
+
+
+@dataclass(frozen=True)
+class TetrisItem:
+    key: str
+    kind: str  # "lane" or "lease"
+    gpu: str
+    mib: int  # reservation released from its current GPU
+    min_mib: int  # smallest reservation acceptable at a destination
+    destinations: tuple[str, ...]
+
+
+class TetrisRetry(Exception):
+    """Lane moves completed under the transition lock; re-plan placement."""
+
+
+class TetrisLeaseMoves(Exception):
+    """Cooperative lease moves must run outside the transition lock."""
+
+    def __init__(self, moves: list[dict[str, Any]]) -> None:
+        super().__init__("cooperative lease relocation required")
+        self.moves = moves
+
+
+def plan_tetris_moves(targets: list[str], free: dict[str, int], items: list[TetrisItem],
+                      target_need: int, max_moves: int = TETRIS_MAX_MOVES) -> dict[str, Any] | None:
+    """Return the least disruptive set of moves that frees target_need on one target GPU.
+
+    Each moved item releases its whole reservation and needs at least min_mib
+    at its destination (full mib when it fits). Plans are ranked by lease
+    moves, then shrunk lanes, then total moves, then remaining target room.
+    """
+    import itertools
+    best: tuple[tuple, dict[str, Any]] | None = None
+    items = items[:TETRIS_MAX_ITEMS]
+    for target in targets:
+        if target not in free:
+            continue
+        if free[target] >= target_need:
+            return {"gpu": target, "moves": [], "free_after": dict(free)}
+        for count in range(1, max_moves + 1):
+            for chosen in itertools.combinations(items, count):
+                options = [[gpu for gpu in item.destinations if gpu != target and gpu != item.gpu
+                            and gpu in free] for item in chosen]
+                if any(not option for option in options):
+                    continue
+                for destinations in itertools.product(*options):
+                    room = dict(free)
+                    for item in chosen:
+                        room[item.gpu] += item.mib
+                    if room[target] < target_need:
+                        continue
+                    for item, gpu in zip(chosen, destinations):
+                        room[gpu] -= item.min_mib
+                    if any(value < 0 for value in room.values()) or room[target] < target_need:
+                        continue
+                    moves, shrunk = [], 0
+                    # Upgrade shrinkable items to their full size where room allows.
+                    for item, gpu in sorted(zip(chosen, destinations), key=lambda pair: pair[0].kind != "lease"):
+                        need = item.min_mib
+                        extra = item.mib - item.min_mib
+                        if extra > 0 and room[gpu] >= extra:
+                            room[gpu] -= extra
+                            need = item.mib
+                        elif extra > 0:
+                            shrunk += 1
+                        moves.append({"key": item.key, "kind": item.kind, "from": item.gpu,
+                                      "to": gpu, "need_mib": need, "full_mib": item.mib})
+                    rank = (sum(move["kind"] == "lease" for move in moves), shrunk,
+                            len(moves), -room[target], target)
+                    if best is None or rank < best[0]:
+                        best = (rank, {"gpu": target, "moves": moves, "free_after": room})
+            if best is not None:
+                break  # fewer moves always beats more moves for the same target set
+    return best[1] if best else None
+
+
+def order_tetris_moves(free: dict[str, int], moves: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Order moves so each destination has room when its move runs, or None on a cycle."""
+    room = dict(free)
+    pending = list(moves)
+    ordered = []
+    while pending:
+        ready = next((move for move in pending if room.get(move["to"], 0) >= move["need_mib"]), None)
+        if ready is None:
+            return None
+        room[ready["to"]] -= ready["need_mib"]
+        room[ready["from"]] = room.get(ready["from"], 0) + ready["full_mib"]
+        ordered.append(ready)
+        pending.remove(ready)
+    return ordered
+
+
 class BackendHTTPError(RuntimeError):
     def __init__(self, method: str, path: str, status: int, data: bytes) -> None:
         self.method = method
@@ -6831,7 +6934,216 @@ class Broker:
         finally:
             self.transition.release()
 
-    def ensure_capacity(
+    def ensure_capacity(self, model: str, parallel: int, request_path: str = "",
+                        gpu_uuids: tuple[str, ...] | None = None,
+                        triggered_by: dict[str, str] | None = None, **kwargs: Any) -> dict[str, Any]:
+        """Admit capacity, repacking movable GPU work when nothing fits (GPU tetris)."""
+        for _ in range(2 * TETRIS_MAX_MOVES + 2):
+            try:
+                return self._ensure_capacity_once(model, parallel, request_path, gpu_uuids,
+                                                  triggered_by, **kwargs)
+            except TetrisRetry:
+                continue
+            except TetrisLeaseMoves as pending:
+                for move in pending.moves:
+                    self._tetris_move_lease(move, model, kwargs.get("check_active"))
+        raise CapacityError("GPU repacking did not converge; existing placements were kept",
+                            reason_code="reclaimable_placement_wait")
+
+    def _reservation_at_context(self, model: str, required_mib: int, context: int) -> int | None:
+        """Exact-metadata reservation of an unfitted profile at a shorter context."""
+        with MODEL_CONTEXT_LOCK:
+            profile = effective_model_context_profile(model)
+            resolution = dict(MODEL_CONTEXT_RESOLUTIONS.get(model, {}))
+            configured = MODEL_CONTEXT_PROFILES.get(model)
+        if (profile is None or resolution.get("memory_estimate_source") != "exact_model_metadata"
+                or resolution.get("limit_reason") == "lease_capacity_fit"):
+            return None
+        verified = profile["context_length"]
+        if context >= verified:
+            return required_mib
+        floor_mib = configured["extra_vram_mib"] if configured else 0
+        try:
+            info = backend_json("POST", "/api/show", {"model": model}, timeout=10.0).get("model_info", {})
+            extra = context_fit_extra_mib(info, context, verified, floor_mib)
+        except (PermanentCapacityError, RuntimeError, OSError, ValueError, TypeError):
+            return None
+        return required_mib + (extra - profile["extra_vram_mib"]) * POOL_INSTANCE_PARALLEL
+
+    def _tetris_make_room(self, model: str, target_need: int, gpu_uuids: tuple[str, ...] | None,
+                          check_active: Callable[[], None] | None = None, *,
+                          include_leases: bool = True) -> None:
+        """Raise TetrisRetry/TetrisLeaseMoves when repacking can free target_need; else return."""
+        if TETRIS_MAX_MOVES <= 0:
+            return
+        with self.cv:
+            blocked = self._ollama_blocked_gpus_locked() | self._peer_reserved_gpus_locked()
+            # Cheap precheck: skip the GPU scan when nothing could move.
+            movable = any(
+                lane.kind == "managed" and lane.model != model and len(lane.scope) == 1
+                and lane.scope[0] not in blocked and lane.in_flight == 0
+                and not lane.loading and not lane.retiring
+                for lane in self.lanes.values()) or (include_leases and any(
+                    lease.state == "active" and lease.placement == "flexible"
+                    and len(lease.gpu_uuids) == 1 and lease.gpu_uuids[0] not in blocked
+                    and lease.priority < TETRIS_LEASE_PRIORITY
+                    for lease in self.leases.values()))
+            if not movable or (gpu_uuids is not None and set(gpu_uuids) <= blocked):
+                return
+        free = {str(device["uuid"]): int(device.get("free_mib") or 0)
+                for device in self._placement_devices(blocked)}
+        preferred = list(gpu_uuids) if gpu_uuids is not None else MODEL_GPU_PREFERENCES.get(model, [])
+        targets = [gpu for gpu in dict.fromkeys([*preferred, *(() if gpu_uuids is not None else
+                                                               sorted(free, key=lambda g: -free[g]))])
+                   if gpu in free]
+        now = time.monotonic()
+        with self.cv:
+            queued = {waiter.model for waiter in self.waiters if waiter.model != model}
+            same_model_lanes: dict[str, int] = {}
+            for lane in self.lanes.values():
+                if lane.kind == "managed":
+                    same_model_lanes[lane.model] = same_model_lanes.get(lane.model, 0) + 1
+            lanes = [lane for lane in self.lanes.values()
+                     if lane.kind == "managed" and lane.model != model and len(lane.scope) == 1
+                     and lane.scope[0] in free and not lane.cpu_offload and lane.in_flight == 0
+                     and not lane.loading and not lane.retiring and lane.model not in queued
+                     and set(lane.protected_scope) == set(lane.scope)]
+            leases = [lease for lease in self.leases.values()
+                      if lease.state == "active" and lease.placement == "flexible"
+                      and len(lease.gpu_uuids) == 1 and lease.gpu_uuids[0] in free
+                      and not lease.exclusive and lease.priority < TETRIS_LEASE_PRIORITY
+                      and TETRIS_LEASE_COOLDOWNS.get(self._lease_ref(lease), 0) <= now
+                      and include_leases]
+            handoff = self._handoff_scopes_locked()
+            policies = {lane.model: self.model_gpu_policy.get(lane.model) for lane in lanes}
+        items = []
+        for lane in lanes:
+            allowed = policies.get(lane.model)
+            destinations = tuple(gpu for gpu in free if gpu not in handoff
+                                 and (not allowed or gpu in allowed))
+            minimum = lane.reserved_mib
+            if same_model_lanes.get(lane.model) == 1:
+                shorter = self._reservation_at_context(lane.model, lane.reserved_mib, CONTEXT_FIT_MIN)
+                if shorter is not None:
+                    minimum = min(lane.reserved_mib, shorter)
+            items.append(TetrisItem("lane:" + lane.lane_id, "lane", lane.scope[0],
+                                    int(lane.reserved_mib), int(minimum), destinations))
+        for lease in leases:
+            destinations = tuple(gpu for gpu in lease.eligible_gpu_uuids
+                                 if gpu in free and gpu not in handoff)
+            items.append(TetrisItem("lease:" + self._lease_ref(lease), "lease", lease.gpu_uuids[0],
+                                    int(lease.requested_mib), int(lease.requested_mib), destinations))
+        plan = plan_tetris_moves(targets, free, items, target_need)
+        if plan is None or not plan["moves"]:
+            return
+        ordered = order_tetris_moves(free, plan["moves"])
+        if ordered is None:
+            return
+        LOG.info("gpu tetris model=%s target=%s need=%s moves=%s", model, plan["gpu"], target_need,
+                 [(move["key"], move["from"], move["to"], move["need_mib"]) for move in ordered])
+        lane_moves = []
+        for move in ordered:
+            if move["kind"] != "lane":
+                break
+            lane_moves.append(move)
+        if not lane_moves:
+            raise TetrisLeaseMoves([ordered[0]])
+        for move in lane_moves:
+            self._tetris_move_lane(move, check_active)
+        raise TetrisRetry()
+
+    def _tetris_move_lane(self, move: dict[str, Any], check_active: Callable[[], None] | None) -> None:
+        """Stop an idle lane and reload it on its planned GPU, shortening context only if needed."""
+        lane_id = move["key"].split(":", 1)[1]
+        with self.cv:
+            lane = self.lanes.get(lane_id)
+            if (lane is None or lane.in_flight or lane.loading or lane.retiring
+                    or lane.scope != (move["from"],)):
+                raise CapacityError("lane changed before GPU repacking", reason_code="reclaimable_placement_wait")
+            lane.retiring = True
+            self.cv.notify_all()
+            model, triggered, full = lane.model, lane.triggered_by, lane.reserved_mib
+        if self._stop_lanes([lane], f"gpu tetris relocation to {move['to']}"):
+            raise CapacityError("repacked lane process group did not stop", reason_code="lane_stop_failed")
+        extra = {"check_active": check_active} if check_active is not None else {}
+
+        def spawn(gpu: str) -> None:
+            with MODEL_CONTEXT_LOCK:
+                required, capabilities = self._model_profile(model)
+                expected = effective_model_context_profile(model)
+                expected = dict(expected) if expected else None
+            self._spawn_lane(model, gpu, required, capabilities, "", triggered,
+                             expected_profile=expected, **extra)
+        try:
+            if move["need_mib"] < full:
+                with self.cv:
+                    blocked = self._ollama_blocked_gpus_locked()
+                room = next((int(device.get("free_mib") or 0) for device in self._placement_devices(blocked)
+                             if device["uuid"] == move["to"]), 0)
+                set_capacity_fit_context(model, None)
+                context = self._fit_context_to_capacity(model, full, room)
+                if context is None:
+                    raise CapacityError("repacked lane no longer fits its destination",
+                                        reason_code="reclaimable_placement_wait")
+                set_capacity_fit_context(model, context)
+            spawn(move["to"])
+            LOG.info("gpu tetris moved lane model=%s %s -> %s", model, move["from"], move["to"])
+        except Exception as exc:
+            LOG.warning("gpu tetris could not reload model=%s on %s: %s; restoring", model, move["to"], exc)
+            try:
+                spawn(move["from"])
+            except Exception as restore_exc:  # It reloads on its next request.
+                LOG.warning("gpu tetris restore of model=%s deferred to demand: %s", model, restore_exc)
+            raise
+
+    def _tetris_move_lease(self, move: dict[str, Any], model: str,
+                           check_active: Callable[[], None] | None) -> None:
+        """Ask one cooperative flexible owner to relocate; it keeps its GPU on timeout."""
+        ref = move["key"].split(":", 1)[1]
+        with self.cv:
+            lease = next((item for item in self.leases.values() if self._lease_ref(item) == ref), None)
+            if (lease is None or lease.state != "active" or lease.placement != "flexible"
+                    or lease.gpu_uuids != [move["from"]]):
+                return  # It already moved or ended; the next pass re-plans.
+            target = self._flexible_gpu_locked([move["to"]], lease.requested_mib)
+            token = lease.token
+            request_id = "handoff_" + secrets.token_urlsafe(18)
+            now = time.time()
+            self.lease_handoff_requests[request_id] = {
+                "id": request_id, "state": "waiting", "owner": "ollama-unify-tetris",
+                "justification": f"repack GPUs so {model} fits", "gpu_uuids": [move["from"]],
+                "requested_mib": 0, "priority": TETRIS_LEASE_PRIORITY,
+                "relocations": [{"lease_ref": ref, "owner": lease.owner, "from_gpu_uuids": [move["from"]],
+                                 "to_gpu_uuid": target, "priority": lease.priority}],
+                "expected_duration_seconds": 0, "created_at": now,
+                "expires_at": now + TETRIS_LEASE_TIMEOUT,
+                "incumbents": [{"owner": lease.owner, "gpu_uuids": [move["from"]]}],
+            }
+            LOG.info("gpu tetris asks lease owner=%s to relocate %s -> %s for model=%s",
+                     lease.owner, move["from"], target, model)
+            self.cv.notify_all()
+        deadline = time.monotonic() + TETRIS_LEASE_TIMEOUT
+        try:
+            while True:
+                if check_active is not None:
+                    check_active()
+                with self.cv:
+                    current = self.leases.get(token)
+                    if current is None or current.state == "idle" or (
+                            current.gpu_uuids == [target] and current.state == "active"):
+                        return
+                    if self.stopping.is_set() or time.monotonic() >= deadline:
+                        TETRIS_LEASE_COOLDOWNS[ref] = time.monotonic() + TETRIS_LEASE_COOLDOWN
+                        raise CapacityError(
+                            f"flexible owner {current.owner} did not relocate; it keeps its GPU",
+                            reason_code="reclaimable_placement_wait")
+                    self.cv.wait(0.5)
+        finally:
+            with self.cv:
+                self.lease_handoff_requests.pop(request_id, None)
+                self.cv.notify_all()
+
+    def _ensure_capacity_once(
         self,
         model: str,
         parallel: int,
@@ -6984,6 +7296,11 @@ class Broker:
                             expected_profile = effective_model_context_profile(model)
                             expected_profile = dict(expected_profile) if expected_profile else None
                         required_mib, capabilities = profile_data
+                    elif (allow_reclaim and not cpu_offload
+                          and MODEL_CONTEXT_RESOLUTIONS.get(model, {}).get("graph_batch_tokens")):
+                        smallest = self._reservation_at_context(model, required_mib, CONTEXT_FIT_MIN)
+                        if smallest is not None:
+                            self._tetris_make_room(model, smallest + headroom, gpu_uuids, check_active)
                 if selected_devices and required_mib > max(
                     int(device.get("total_mib") or 0)
                     for device in selected_devices
@@ -7143,6 +7460,12 @@ class Broker:
                         raise BackgroundCapacityDeferred(
                             "background work yields because no unreserved GPU placement fits without reclamation"
                         )
+                    if missing == 1 and not placements and not cpu_offload:
+                        # Moving an idle lane keeps it warm; prefer it to eviction.
+                        self._tetris_make_room(
+                            model, required_mib + (headroom if fitted_gpu is not None else 0),
+                            (fitted_gpu,) if fitted_gpu is not None else gpu_uuids, check_active,
+                            include_leases=False)
 
                     device_uuids = set(virtual_free)
                     with self.cv:
@@ -7177,6 +7500,10 @@ class Broker:
                         if victim is not None:
                             victim.retiring = True
                             self.cv.notify_all()
+                    if victim is None and missing == 1 and not placements and not cpu_offload:
+                        self._tetris_make_room(
+                            model, required_mib + (headroom if fitted_gpu is not None else 0),
+                            (fitted_gpu,) if fitted_gpu is not None else gpu_uuids, check_active)
                     if victim is None:
                         free = sorted(
                             (int(device.get("free_mib") or 0),
