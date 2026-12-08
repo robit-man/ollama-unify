@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """CPU-only model-maximum context, identity, and KV admission regressions."""
 import copy
+import http.client
 import importlib.machinery
 import importlib.util
 import json
@@ -814,6 +815,72 @@ class ModelContextTests(unittest.TestCase):
 
 
 @unittest.skipUnless(FIXTURE_BIN, 'requires CPU fixture binary directory')
+class OpenAIChatBridgeTests(unittest.TestCase):
+    def test_request_translation_preserves_conversation_tools_and_sampling(self):
+        tools = [{'type': 'function', 'function': {'name': 'read', 'parameters': {'type': 'object'}}}]
+        native, meta = n.openai_chat_to_native({
+            'model': 'm', 'stream': True, 'stream_options': {'include_usage': True},
+            'temperature': 0.2, 'max_completion_tokens': 9, 'stop': 'END', 'seed': 4,
+            'response_format': {'type': 'json_object'}, 'reasoning_effort': 'none', 'tools': tools,
+            'options': {'num_batch': 4096, 'num_gpu': 99}, 'keep_alive': 0,
+            'messages': [
+                {'role': 'developer', 'content': 'sys'},
+                {'role': 'user', 'content': [{'type': 'text', 'text': 'look '},
+                                             {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,QUJD'}}]},
+                {'role': 'assistant', 'content': None, 'reasoning_content': 'hmm', 'tool_calls': [
+                    {'id': 'call_1', 'type': 'function', 'function': {'name': 'read', 'arguments': '{"p":1}'}}]},
+                {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'data'},
+            ],
+        })
+        self.assertEqual(meta, {'model': 'm', 'stream': True, 'include_usage': True})
+        self.assertEqual(native['options'], {'temperature': 0.2, 'seed': 4, 'num_predict': 9, 'stop': ['END']})
+        self.assertNotIn('keep_alive', native)
+        self.assertEqual(native['format'], 'json')
+        self.assertIs(native['think'], False)
+        self.assertEqual(native['tools'], tools)
+        self.assertEqual(native['messages'], [
+            {'role': 'system', 'content': 'sys'},
+            {'role': 'user', 'content': 'look ', 'images': ['QUJD']},
+            {'role': 'assistant', 'content': '', 'thinking': 'hmm',
+             'tool_calls': [{'function': {'name': 'read', 'arguments': {'p': 1}}}]},
+            {'role': 'tool', 'content': 'data', 'tool_name': 'read'},
+        ])
+
+    def test_invalid_requests_are_client_errors(self):
+        for payload in ({'messages': 'x'}, {'messages': [], 'n': 2},
+                        {'messages': [{'role': 'wizard', 'content': ''}]},
+                        {'messages': [{'role': 'user', 'content': [
+                            {'type': 'image_url', 'image_url': {'url': 'https://example.invalid/a.png'}}]}]},
+                        {'messages': [{'role': 'assistant', 'tool_calls': [
+                            {'function': {'name': 'f', 'arguments': '{bad'}}]}]}):
+            with self.subTest(payload=payload), self.assertRaises(n.PermanentCapacityError) as raised:
+                n.openai_chat_to_native(payload)
+            self.assertEqual(raised.exception.status, 400)
+            self.assertEqual(raised.exception.reason_code, 'invalid_openai_request')
+
+    def test_stream_translation_emits_tool_calls_finish_and_done(self):
+        bridge = n.OpenAIChatBridge({'model': 'm', 'stream': True})
+        first = bridge.stream_events(b'{"message":{"role":"assistant","thinking":"t"},"done":false}')
+        second = bridge.stream_events(json.dumps({'message': {'role': 'assistant', 'content': '', 'tool_calls': [
+            {'function': {'name': 'f', 'arguments': {'a': 1}}}]}, 'done': True, 'done_reason': 'stop'}).encode())
+        events = [line[6:] for line in (first + second).decode().splitlines() if line.startswith('data: ')]
+        self.assertEqual(events[-1], '[DONE]')
+        chunks = [json.loads(event) for event in events[:-1]]
+        self.assertEqual(chunks[0]['choices'][0]['delta'], {'role': 'assistant', 'reasoning': 't'})
+        self.assertEqual(chunks[1]['choices'][0]['delta']['tool_calls'][0]['function'],
+                         {'name': 'f', 'arguments': '{"a":1}'})
+        self.assertEqual(chunks[-1]['choices'][0]['finish_reason'], 'tool_calls')
+        self.assertEqual(bridge.stream_end(), b'')
+
+    def test_backend_errors_are_rendered_in_openai_shape(self):
+        bridge = n.OpenAIChatBridge({'model': 'm'})
+        self.assertEqual(bridge.error_body(400, b'{"error":"bad"}')['error']['message'], 'bad')
+        self.assertEqual(bridge.error_body(500, b'boom')['error']['type'], 'api_error')
+        events = bridge.stream_events(b'{"error":"runner died"}').decode()
+        self.assertIn('runner died', events)
+        self.assertTrue(events.endswith('data: [DONE]\n\n'))
+
+
 class ModelContextIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1030,7 +1097,6 @@ class ModelContextIntegrationTests(unittest.TestCase):
                                model_info=INKLING_INFO) as case:
                 for path, options, status, reason in (
                     ('/api/chat', {'num_batch': 2048}, 400, 'invalid_model_options'),
-                    ('/v1/chat/completions', {}, 422, 'model_context_openai_mismatch'),
                 ):
                     with self.subTest(path=path):
                         code, result, _ = p.http_json(case.proxy_port, 'POST', path, {
@@ -1041,6 +1107,65 @@ class ModelContextIntegrationTests(unittest.TestCase):
                         self.assertEqual(result['reason_code'], reason)
                 self.assertFalse([event for event in p.events(case.event_log)
                                   if event['kind'] in ('request', 'start')])
+
+    def test_openai_chat_is_bridged_to_native_with_the_verified_batch(self):
+        p = self.pool
+        with mock.patch.dict(os.environ, {'OLLAMA_UNIFY_CONTEXT_HARD_LIMIT': '32768'}):
+            with p.PoolHarness(HELPER, FIXTURE_BIN, auto_model_context=True,
+                               model_info=INKLING_INFO) as case:
+                code, result, headers = p.http_json(case.proxy_port, 'POST', '/v1/chat/completions', {
+                    'model': p.MODEL, 'stream': False, 'max_tokens': 64,
+                    'messages': [{'role': 'user', 'content': 'hi'}],
+                    'options': {'num_batch': 2048}, 'mock_request_id': 'openai-bridge',
+                    'mock_message': {'role': 'assistant', 'content': 'hello', 'tool_calls': [
+                        {'function': {'name': 'read', 'arguments': {'path': 'x'}}}]},
+                })
+                self.assertEqual(code, 200, result)
+                self.assertEqual(headers.get('X-Ollama-Unify-Native-Bridge'), 'openai-chat')
+                self.assertEqual(result['object'], 'chat.completion')
+                choice, = result['choices']
+                self.assertEqual(choice['finish_reason'], 'tool_calls')
+                self.assertEqual(choice['message']['content'], 'hello')
+                call, = choice['message']['tool_calls']
+                self.assertEqual(call['function'], {'name': 'read', 'arguments': '{"path":"x"}'})
+                self.assertEqual(result['usage'], {'prompt_tokens': 7, 'completion_tokens': 3,
+                                                   'total_tokens': 10})
+                request, = [event for event in p.request_events(case.event_log)
+                            if event['request_id'] == 'openai-bridge']
+                self.assertEqual(request['path'], '/api/chat')
+                self.assertEqual(request['options']['num_batch'], 128)
+                self.assertEqual(request['options']['num_ctx'], 32768)
+                self.assertEqual(request['options']['num_predict'], 64)
+
+                conn = http.client.HTTPConnection('127.0.0.1', case.proxy_port, timeout=10)
+                conn.request('POST', '/v1/chat/completions', body=json.dumps({
+                    'model': p.MODEL, 'stream': True, 'stream_options': {'include_usage': True},
+                    'messages': [{'role': 'user', 'content': 'hi'}], 'mock_request_id': 'openai-stream',
+                    'mock_stream': True, 'mock_stream_count': 2, 'mock_message': {},
+                }), headers={'Content-Type': 'application/json'})
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader('Content-Type'), 'text/event-stream')
+                events = [line[6:] for line in response.read().decode().splitlines() if line.startswith('data: ')]
+                conn.close()
+                self.assertEqual(events[-1], '[DONE]')
+                chunks = [json.loads(event) for event in events[:-1]]
+                text = ''.join(chunk['choices'][0]['delta'].get('content', '')
+                               for chunk in chunks if chunk['choices'])
+                self.assertEqual(text, 'chunk-1chunk-2')
+                self.assertEqual(chunks[0]['choices'][0]['delta']['role'], 'assistant')
+                self.assertEqual([chunk['choices'][0]['finish_reason'] for chunk in chunks
+                                  if chunk['choices'] and chunk['choices'][0]['finish_reason']], ['stop'])
+                self.assertEqual(chunks[-1]['usage']['completion_tokens'], 2)
+                stream_request, = [event for event in p.request_events(case.event_log)
+                                   if event['request_id'] == 'openai-stream']
+                self.assertEqual(stream_request['options']['num_batch'], 128)
+
+                code, result, _ = p.http_json(case.proxy_port, 'POST', '/v1/chat/completions', {
+                    'model': p.MODEL, 'messages': [{'role': 'user', 'content': 'hi'}],
+                }, extra_headers={'X-Ollama-Unify-Logical-Request-Id': 'turn:bridge'})
+                self.assertEqual(code, 400, result)
+                self.assertEqual(result['reason_code'], 'openai_bridge_unsupported_control')
 
     def test_unknown_resource_geometry_returns_actionable_failure_without_start(self):
         p = self.pool

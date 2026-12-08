@@ -1886,6 +1886,291 @@ def clamp_request(path: str, content_type: str, body: bytes) -> bytes:
     return json.dumps(payload, separators=(",", ":")).encode()
 
 
+OPENAI_CHAT_PATH = "/v1/chat/completions"
+# Native request keys computed by the bridge. Client copies are discarded so
+# an OpenAI body cannot smuggle native runner options past the translation.
+OPENAI_BRIDGE_RESERVED_KEYS = {
+    "model", "messages", "tools", "stream", "stream_options", "options", "format", "think",
+    "keep_alive", "template", "raw", "system", "context", "images", "prompt", "suffix",
+    "temperature", "top_p", "max_tokens", "max_completion_tokens", "stop", "seed",
+    "frequency_penalty", "presence_penalty", "response_format", "reasoning_effort",
+    "reasoning", "n", "tool_choice", "logprobs", "top_logprobs", "user", "parallel_tool_calls",
+}
+
+
+def openai_chat_requires_native_bridge(model: str) -> bool:
+    """Whether an OpenAI chat request must be carried on the native API.
+
+    Ollama's OpenAI layer cannot carry num_batch or override a wrapper's
+    num_ctx, so a runner loaded through it would leave the admitted
+    geometry. Such requests are translated instead of being refused.
+    """
+    if not model:
+        return False
+    profile = (resolve_model_context_profile(model) if POOL_ENABLED
+               else effective_model_context_profile(model))
+    if profile is None:
+        return False
+    resolution = MODEL_CONTEXT_RESOLUTIONS.get(model, {})
+    return (resolution.get("graph_batch_tokens") is not None
+            or not resolution.get("openai_context_compatible", True))
+
+
+def _bridge_invalid(message: str) -> PermanentCapacityError:
+    return PermanentCapacityError(message, 400, "invalid_openai_request")
+
+
+def _openai_content_to_native(content: Any) -> tuple[str, list[str]]:
+    if content is None:
+        return "", []
+    if isinstance(content, str):
+        return content, []
+    if not isinstance(content, list):
+        raise _bridge_invalid("message content must be a string or an array of parts")
+    texts: list[str] = []
+    images: list[str] = []
+    for part in content:
+        if not isinstance(part, dict):
+            raise _bridge_invalid("message content parts must be objects")
+        kind = part.get("type")
+        if kind in ("text", "input_text"):
+            texts.append(str(part.get("text") or ""))
+        elif kind == "image_url":
+            image = part.get("image_url")
+            url = image.get("url") if isinstance(image, dict) else image
+            if not isinstance(url, str) or not url.startswith("data:") or "," not in url:
+                raise _bridge_invalid("image_url must be a base64 data URL")
+            images.append(url.split(",", 1)[1])
+        else:
+            raise _bridge_invalid(f"unsupported message content part type: {kind!r}")
+    return "".join(texts), images
+
+
+def openai_chat_to_native(payload: dict) -> tuple[dict, dict]:
+    """Translate an OpenAI chat completion body to a native /api/chat body."""
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        raise _bridge_invalid("messages must be an array")
+    n_choices = payload.get("n", 1)
+    if n_choices not in (None, 1):
+        raise _bridge_invalid("only n=1 is supported")
+    native_messages: list[dict] = []
+    tool_names: dict[str, str] = {}
+    for message in messages:
+        if not isinstance(message, dict):
+            raise _bridge_invalid("each message must be an object")
+        role = message.get("role")
+        if role == "developer":
+            role = "system"
+        if role not in ("system", "user", "assistant", "tool"):
+            raise _bridge_invalid(f"unsupported message role: {role!r}")
+        text, images = _openai_content_to_native(message.get("content"))
+        native: dict[str, Any] = {"role": role, "content": text}
+        if images:
+            native["images"] = images
+        reasoning = message.get("reasoning") or message.get("reasoning_content")
+        if role == "assistant" and isinstance(reasoning, str) and reasoning:
+            native["thinking"] = reasoning
+        calls = message.get("tool_calls")
+        if role == "assistant" and calls:
+            if not isinstance(calls, list):
+                raise _bridge_invalid("tool_calls must be an array")
+            native_calls = []
+            for call in calls:
+                function = call.get("function") if isinstance(call, dict) else None
+                if not isinstance(function, dict) or not isinstance(function.get("name"), str):
+                    raise _bridge_invalid("tool_calls entries require function.name")
+                arguments = function.get("arguments", {})
+                if isinstance(arguments, str):
+                    try:
+                        arguments = json.loads(arguments) if arguments.strip() else {}
+                    except ValueError as exc:
+                        raise _bridge_invalid("tool call arguments must be JSON") from exc
+                if not isinstance(arguments, dict):
+                    raise _bridge_invalid("tool call arguments must be a JSON object")
+                if isinstance(call.get("id"), str):
+                    tool_names[call["id"]] = function["name"]
+                native_calls.append({"function": {"name": function["name"], "arguments": arguments}})
+            native["tool_calls"] = native_calls
+        if role == "tool":
+            name = message.get("name") or tool_names.get(str(message.get("tool_call_id") or ""))
+            if isinstance(name, str) and name:
+                native["tool_name"] = name
+        native_messages.append(native)
+
+    native_payload: dict[str, Any] = {key: value for key, value in payload.items()
+                                      if key not in OPENAI_BRIDGE_RESERVED_KEYS}
+    native_payload.update({"model": payload.get("model"), "messages": native_messages,
+                           "stream": payload.get("stream") is True})
+    tools = payload.get("tools")
+    if tools:
+        if not isinstance(tools, list):
+            raise _bridge_invalid("tools must be an array")
+        native_payload["tools"] = tools
+    options: dict[str, Any] = {}
+    for source, target in (("temperature", "temperature"), ("top_p", "top_p"), ("seed", "seed"),
+                           ("frequency_penalty", "frequency_penalty"),
+                           ("presence_penalty", "presence_penalty")):
+        if payload.get(source) is not None:
+            options[target] = payload[source]
+    limit = payload.get("max_completion_tokens", payload.get("max_tokens"))
+    if limit is not None:
+        options["num_predict"] = limit
+    stop = payload.get("stop")
+    if stop is not None:
+        options["stop"] = [stop] if isinstance(stop, str) else stop
+    native_payload["options"] = options
+    response_format = payload.get("response_format")
+    if isinstance(response_format, dict):
+        kind = response_format.get("type")
+        if kind == "json_object":
+            native_payload["format"] = "json"
+        elif kind == "json_schema":
+            schema = (response_format.get("json_schema") or {}).get("schema")
+            if not isinstance(schema, dict):
+                raise _bridge_invalid("response_format.json_schema.schema must be an object")
+            native_payload["format"] = schema
+    effort = payload.get("reasoning_effort")
+    if effort is None and isinstance(payload.get("reasoning"), dict):
+        effort = payload["reasoning"].get("effort")
+    if isinstance(effort, str):
+        native_payload["think"] = False if effort == "none" else effort
+    stream_options = payload.get("stream_options")
+    meta = {
+        "model": payload.get("model"),
+        "stream": native_payload["stream"],
+        "include_usage": bool(isinstance(stream_options, dict) and stream_options.get("include_usage")),
+    }
+    return native_payload, meta
+
+
+class OpenAIChatBridge:
+    """Render native /api/chat responses as OpenAI chat completion responses."""
+
+    def __init__(self, meta: dict) -> None:
+        self.model = str(meta.get("model") or "")
+        self.stream = bool(meta.get("stream"))
+        self.include_usage = bool(meta.get("include_usage"))
+        self.id = "chatcmpl-" + secrets.token_hex(12)
+        self.created = int(time.time())
+        self.role_sent = False
+        self.tool_index = 0
+        self.finished = False
+
+    def _usage(self, native: dict) -> dict:
+        prompt = int(native.get("prompt_eval_count") or 0)
+        completion = int(native.get("eval_count") or 0)
+        return {"prompt_tokens": prompt, "completion_tokens": completion,
+                "total_tokens": prompt + completion}
+
+    def _tool_calls(self, message: dict) -> list[dict]:
+        calls = []
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") if isinstance(call, dict) else None
+            if not isinstance(function, dict):
+                continue
+            arguments = function.get("arguments", {})
+            calls.append({
+                "index": self.tool_index,
+                "id": str(call.get("id") or "call_" + secrets.token_hex(8)),
+                "type": "function",
+                "function": {"name": str(function.get("name") or ""),
+                             "arguments": arguments if isinstance(arguments, str)
+                             else json.dumps(arguments, separators=(",", ":"))},
+            })
+            self.tool_index += 1
+        return calls
+
+    def _finish_reason(self, native: dict) -> str:
+        if self.tool_index:
+            return "tool_calls"
+        return "length" if native.get("done_reason") == "length" else "stop"
+
+    @staticmethod
+    def error_body(status: int, data: bytes) -> dict:
+        message = data.decode("utf-8", "replace")
+        try:
+            decoded = json.loads(data)
+            if isinstance(decoded, dict) and decoded.get("error") is not None:
+                error = decoded["error"]
+                message = error if isinstance(error, str) else json.dumps(error)
+        except ValueError:
+            pass
+        return {"error": {"message": message,
+                          "type": "invalid_request_error" if status < 500 else "api_error",
+                          "param": None, "code": None}}
+
+    def completion(self, native: dict) -> dict:
+        message = native.get("message") if isinstance(native.get("message"), dict) else {}
+        out: dict[str, Any] = {"role": "assistant", "content": str(message.get("content") or "")}
+        if message.get("thinking"):
+            out["reasoning"] = message["thinking"]
+        calls = self._tool_calls(message)
+        if calls:
+            out["tool_calls"] = calls
+        return {"id": self.id, "object": "chat.completion", "created": self.created,
+                "model": self.model, "system_fingerprint": "fp_ollama",
+                "choices": [{"index": 0, "message": out, "finish_reason": self._finish_reason(native)}],
+                "usage": self._usage(native)}
+
+    def _event(self, payload: dict) -> bytes:
+        return b"data: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n"
+
+    def _chunk(self, delta: dict, finish_reason: str | None) -> bytes:
+        return self._event({"id": self.id, "object": "chat.completion.chunk", "created": self.created,
+                            "model": self.model, "system_fingerprint": "fp_ollama",
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]})
+
+    def stream_events(self, line: bytes) -> bytes:
+        """Translate one native NDJSON stream line into SSE events."""
+        if self.finished or not line.strip():
+            return b""
+        try:
+            native = json.loads(line)
+        except ValueError:
+            return b""
+        if not isinstance(native, dict):
+            return b""
+        if native.get("error") is not None:
+            self.finished = True
+            return self._event(self.error_body(500, line)) + b"data: [DONE]\n\n"
+        message = native.get("message") if isinstance(native.get("message"), dict) else {}
+        delta: dict[str, Any] = {}
+        if not self.role_sent:
+            delta["role"] = "assistant"
+            self.role_sent = True
+        if message.get("content"):
+            delta["content"] = message["content"]
+        if message.get("thinking"):
+            delta["reasoning"] = message["thinking"]
+        calls = self._tool_calls(message)
+        if calls:
+            delta["tool_calls"] = calls
+        events = b""
+        has_payload = any(key in delta for key in ("content", "reasoning", "tool_calls"))
+        if has_payload or "role" in delta:
+            if not has_payload:
+                delta["content"] = ""
+            events += self._chunk(delta, None)
+        if native.get("done"):
+            self.finished = True
+            events += self._chunk({}, self._finish_reason(native))
+            if self.include_usage:
+                events += self._event({"id": self.id, "object": "chat.completion.chunk",
+                                       "created": self.created, "model": self.model,
+                                       "system_fingerprint": "fp_ollama", "choices": [],
+                                       "usage": self._usage(native)})
+            events += b"data: [DONE]\n\n"
+        return events
+
+    def stream_end(self) -> bytes:
+        """Terminate a stream whose backend ended without a done record."""
+        if self.finished:
+            return b""
+        self.finished = True
+        return self._chunk({}, "stop") + b"data: [DONE]\n\n"
+
+
 def backend_json_at(host: str, port: int, method: str, path: str,
                     payload: dict[str, Any] | None = None,
                     timeout: float = 10.0, *,
@@ -10313,6 +10598,8 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         warm_admission = None
         is_resume = False
         client_key = ""
+        openai_bridge = None
+        forward_path = self.path
         try:
             (
                 logical_request_id,
@@ -10385,6 +10672,25 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 if system_one:
                     require_system_one_gpu(gpu_uuids, cpu_offload)
                     model = read_system_one_model(body)
+                if path == OPENAI_CHAT_PATH and body:
+                    try:
+                        openai_payload = json.loads(body)
+                    except (TypeError, ValueError):
+                        openai_payload = None
+                    if isinstance(openai_payload, dict) and openai_chat_requires_native_bridge(
+                            canonical_model_tag(str(openai_payload.get("model") or ""))):
+                        if logical_request_id or warm_admission is not None:
+                            raise PermanentCapacityError(
+                                "logical request replay and warm admission require the native API "
+                                "for this model", 400, "openai_bridge_unsupported_control",
+                                logical_request_id=logical_request_id)
+                        # Carry the verified num_ctx/num_batch on the native
+                        # API, then translate the reply back to OpenAI form.
+                        native_payload, bridge_meta = openai_chat_to_native(openai_payload)
+                        openai_bridge = OpenAIChatBridge(bridge_meta)
+                        body = json.dumps(native_payload, separators=(",", ":")).encode()
+                        path = forward_path = "/api/chat"
+                        content_type = "application/json"
                 if warm_admission is not None:
                     try:
                         original_payload = json.loads(body)
@@ -10393,7 +10699,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                     except (ValueError, TypeError) as exc:
                         raise PermanentCapacityError("warm inference requires valid JSON", 400,
                                                      "invalid_warm_admission") from exc
-                body = clamp_request(self.path, content_type, body)
+                body = clamp_request(forward_path, content_type, body)
                 # The routed model is read from the body on path alone, for the
                 # same reason the clamp above is. Keying this on the declared
                 # Content-Type left an inference request with a JSON body sent
@@ -10570,7 +10876,11 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 raise ConnectionAbortedError(
                     "request was cancelled before backend dispatch"
                 )
-            backend.request(self.command, self.path, body=body if body else None, headers=headers)
+            if openai_bridge is not None:
+                headers = {key: value for key, value in headers.items()
+                           if key.lower() not in ("content-type", "accept", "accept-encoding")}
+                headers["Content-Type"] = "application/json"
+            backend.request(self.command, forward_path, body=body if body else None, headers=headers)
             if not self.broker.renew_request_activity(
                 admission, "request_sent"
             ):
@@ -10585,6 +10895,15 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 raise ConnectionAbortedError(
                     "request was cancelled before response headers"
                 )
+            if openai_bridge is not None:
+                bridge_state = {"started": False}
+                try:
+                    succeeded = self._relay_openai_bridge(
+                        admission, response, openai_bridge, lane, workload_class,
+                        queue_policy, bridge_state)
+                finally:
+                    response_started = bridge_state["started"]
+                return
             forwarded_headers = [
                 (key, value) for key, value in response.getheaders()
                 if key.lower() not in HOP_HEADERS
@@ -10812,6 +11131,86 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 watcher_stop_reader,
                 client_watcher,
             )
+
+    def _relay_openai_bridge(self, admission: Any, response: Any, bridge: OpenAIChatBridge,
+                             lane: Any, workload_class: str, queue_policy: str,
+                             state: dict) -> bool:
+        """Relay a native /api/chat response to the client in OpenAI form."""
+        broker_headers = [
+            ("X-Ollama-Unify-Lane", lane.lane_id),
+            ("X-Ollama-Unify-Request-Id", admission.request_id),
+            ("X-Ollama-Unify-Workload-Class", workload_class),
+            ("X-Ollama-Unify-Queue-Policy", queue_policy),
+            ("X-Ollama-Unify-Queue-Ms", str(admission.queue_ms)),
+            ("X-Ollama-Unify-Native-Bridge", "openai-chat"),
+        ]
+        reader = getattr(response, "read1", response.read)
+
+        def read_chunks():
+            while True:
+                chunk = reader(65536)
+                if not chunk:
+                    if not self.broker.request_backend_complete(admission):
+                        raise ConnectionAbortedError("backend response ended after request cancellation")
+                    return
+                if not self.broker.renew_request_activity(admission, "response_body"):
+                    raise ConnectionAbortedError("request was cancelled during response")
+                yield chunk
+
+        def write(data: bytes) -> None:
+            if not data:
+                return
+            try:
+                self.wfile.write(data)
+                self.wfile.flush()
+            except OSError as exc:
+                self.broker.request_client_detached(admission)
+                raise ClientDisconnected("client disconnected during response") from exc
+
+        def start(status: int, content_type: str, length: int | None) -> None:
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Cache-Control", "no-cache")
+                for key, value in broker_headers:
+                    self.send_header(key, value)
+                if length is None:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                else:
+                    self.send_header("Content-Length", str(length))
+                self.end_headers()
+            except OSError as exc:
+                self.broker.request_client_detached(admission)
+                raise ClientDisconnected("client disconnected before response headers") from exc
+            state["started"] = True
+
+        if response.status != 200 or not bridge.stream:
+            data = b"".join(read_chunks())
+            if response.status == 200:
+                try:
+                    native = json.loads(data)
+                except ValueError:
+                    native = None
+                if not isinstance(native, dict):
+                    payload = bridge.error_body(502, b"backend returned an invalid chat response")
+                    status = 502
+                else:
+                    payload, status = bridge.completion(native), 200
+            else:
+                payload, status = bridge.error_body(response.status, data), response.status
+            body = json.dumps(payload, separators=(",", ":")).encode()
+            start(status, "application/json", len(body))
+            write(body)
+            return status < 500
+        start(200, "text/event-stream", None)
+        pending = b""
+        for chunk in read_chunks():
+            pending += chunk
+            *lines, pending = pending.split(b"\n")
+            write(b"".join(bridge.stream_events(line) for line in lines))
+        write(bridge.stream_events(pending) + bridge.stream_end())
+        return True
 
     do_GET = _handle
     do_POST = _handle

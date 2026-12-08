@@ -184,10 +184,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             chunk_interval = max(
                 0.0, float(payload.get("mock_stream_interval") or 0.02)
             )
+            chat_message = payload.get("mock_message")
             chunks = [
                 json.dumps({
-                    "message": f"chunk-{index + 1}",
+                    "message": ({"role": "assistant", "content": f"chunk-{index + 1}"}
+                                if chat_message is not None else f"chunk-{index + 1}"),
                     "done": index + 1 == chunk_count,
+                    **({"done_reason": "stop", "prompt_eval_count": 7, "eval_count": chunk_count}
+                       if chat_message is not None and index + 1 == chunk_count else {}),
                 }, separators=(",", ":")).encode() + b"\n"
                 for index in range(chunk_count)
             ]
@@ -234,6 +238,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 emit("embedding_execution", model=model,
                      request_id=payload.get("mock_request_id"))
                 response_payload["embeddings"] = [[0.25, 0.75]]
+        if payload.get("mock_message") is not None:
+            response_payload.update({"message": payload["mock_message"], "done_reason": "stop",
+                                     "prompt_eval_count": 7, "eval_count": 3})
         mock_body_size = int(payload.get("mock_body_size") or 0)
         if mock_body_size > 0:
             response_payload["padding"] = "x" * mock_body_size
