@@ -1306,6 +1306,28 @@ class ModelContextIntegrationTests(unittest.TestCase):
             self.assertGreaterEqual(moved['resolved_context_length'], 32768)
             self.assertLessEqual(moved['reserved_mib'], 81920 - 3072 - 60000)
 
+    def test_lane_displaced_by_a_fixed_lease_reloads_on_a_gpu_with_room(self):
+        p = self.pool
+        gib = 1024 ** 3
+        tags = [{'name': 'fixture-small:latest', 'model': 'fixture-small:latest', 'size': 20 * gib,
+                 'capabilities': ['completion']}]
+        with p.PoolHarness(HELPER, FIXTURE_BIN, max_servers=3, tags=tags, runner_vram_mib=1024) as case:
+            busy = p.control(case.socket_path, {'action': 'acquire', 'owner': 'fixed-1',
+                                                'gpu_uuids': ['GPU-large-1'], 'requested_mib': 75000,
+                                                'ttl': 60})['lease']
+            p.control(case.socket_path, {'action': 'ready', 'token': busy['token']})
+            code, small, _ = case.capacity('fixture-small:latest', gpu_uuids=['GPU-large-0'])
+            self.assertEqual(code, 200, small)
+            pinned = p.control(case.socket_path, {'action': 'acquire', 'owner': 'pinned-0',
+                                                  'gpu_uuids': ['GPU-large-0'], 'requested_mib': 75000,
+                                                  'ttl': 60})
+            self.assertTrue(pinned.get('ok'), pinned)
+            p.wait_until(lambda: [lane['gpu_uuids'] for lane in p.managed_lanes(case.status())]
+                         == [['GPU-large-2']], 'displaced lane reloads on the free GPU')
+            leases = {lease['owner']: lease['gpu_uuids'] for lease in case.status()['leases']}
+            self.assertEqual(leases['pinned-0'], ['GPU-large-0'])
+            self.assertEqual(leases['fixed-1'], ['GPU-large-1'])
+
     def test_unknown_resource_geometry_returns_actionable_failure_without_start(self):
         p = self.pool
         with p.PoolHarness(HELPER, FIXTURE_BIN, auto_model_context=True, model_info={

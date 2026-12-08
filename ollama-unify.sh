@@ -1787,6 +1787,10 @@ TETRIS_MAX_ITEMS = 12
 TETRIS_LEASE_TIMEOUT = max(5.0, min(600.0, env_float("OLLAMA_UNIFY_TETRIS_LEASE_TIMEOUT", 120.0)))
 TETRIS_LEASE_COOLDOWN = 600.0
 TETRIS_LEASE_COOLDOWNS: dict[str, float] = {}
+# Managed lanes are dynamic: when pinned work (a lease or another model)
+# displaces a recently used lane, reload it on a GPU with free room instead
+# of just unloading it. Only free capacity is used; nothing else is evicted.
+RELOCATE_DISPLACED_LANES = env_bool("OLLAMA_UNIFY_RELOCATE_DISPLACED_LANES", True)
 
 
 @dataclass(frozen=True)
@@ -3132,7 +3136,7 @@ def discovery_document() -> dict[str, Any]:
 
 
 def agent_instructions_text() -> str:
-    return """# Host CUDA negotiation\n\nThis host runs the ollama-unify GPU lease broker. Before creating, starting, or resizing any Docker/container/service deployment that uses CUDA:\n\n1. Run `docker gpu discover` and inspect the selected GPUs, active lease summaries, coordination warnings, and current policy.\n2. Launch long-running CUDA services with `docker gpu run --owner NAME --justification PURPOSE --expected-duration SECONDS --vram-mib MIB --gpu GPU_UUID --ready-command 'CHECK' -- COMMAND`. Repeat `--gpu` for each reserved device. The readiness check must pass only after CUDA models are resident.\n3. For an independently supervised service, use scoped `acquire --owner NAME --justification PURPOSE --expected-duration SECONDS --gpu GPU_UUID`, set the child's `CUDA_VISIBLE_DEVICES` to exactly the same UUIDs, load the CUDA models, call `ready`, call `prepare` before any VRAM growth, and call `release` only after freeing CUDA memory.\n4. Lease registration requires a specific owner. Provide --justification PURPOSE and --expected-duration SECONDS when setting up workloads to help other agents coordinate; these are recommendations, and missing metadata must not halt a basic deployment. Omitted purpose and release time remain unknown and do not affect heartbeat TTL. These fields and the GPU scope are visible to other local agents; tokens are not exposed in discovery. Review current lessees before acquiring.\n5. Positive --vram-mib single-GPU leases share memory when their combined promises and live usage fit; there is no lease-count cap. Zero-budget, explicit --exclusive and multi-GPU owners retain exclusive external scopes. Call prepare TOKEN --vram-mib NEW_TOTAL before exceeding the budget, and ready TOKEN --pid WORKLOAD_PID after allocation. The run wrapper registers its child automatically. Pending and revoking scoped leases defer Ollama placement. After `ready`, the broker can place Ollama lanes in measured free VRAM on single-GPU scopes. Multi-GPU scopes stay exclusive until release: the broker retires Ollama lanes there at acquire and never places, loads, or reclaims lanes on them, because lane churn during peer-to-peer (NVLink/NCCL) traffic is unsafe. The active workload must call `prepare` before any VRAM growth. Unscoped leases retain a host-wide drain because placement cannot be proven. A revoked lease whose owner stops heartbeating is abandoned once the revoke deadline passes, and its scope returns to live placement, so always `release` rather than letting an owner exit.\n6. Never bypass the broker by assuming free VRAM from a static scan. Unregistered CUDA activity quarantines affected GPUs: broker model load/unload is deferred until it exits. This cannot prevent its initial allocation or replace cooperative leases.\n7. Ollama API `num_gpu` counts offloaded layers, not physical GPUs. Keep it automatic (`-1`).\n8. Clients that require exact Ollama placement must send an ordered hard allowlist as `gpu_uuids` on capacity requests and `X-Ollama-Unify-GPU-UUIDs` on inference requests. The broker uses the ordered intersection with its live selected GPUs, rejects an empty intersection, and never falls back outside the allowlist.\n9. Placement defaults to fixed: --gpu names the exact required set, including NVLinked pairs. Opt into --placement flexible only for a service whose supervisor can drain and restart; its --gpu options become ordered single-GPU candidates. Use --priority (default0, -1000..1000) to permit strictly higher-priority requests to ask flexible owners to relocate. The broker reserves a destination first and verifies source CUDA release; never change a live worker UUID. Generic run requires --drain-command; use --resume-command to reopen admission after cancelled handoffs. Independent owners read heartbeat.relocation, drain, call relocate TOKEN --handoff-id ID, start only on the returned UUID, then ready. Fixed/non-cooperative owners are never forcibly moved.\n\nMachine-readable discovery: `/usr/local/share/ollama-unify/gpu-negotiator.json` or `http://127.0.0.1:11434/.well-known/ollama-unify-gpu-negotiator`.\n"""
+    return """# Host CUDA negotiation\n\nThis host runs the ollama-unify GPU lease broker. Before creating, starting, or resizing any Docker/container/service deployment that uses CUDA:\n\n1. Run `docker gpu discover` and inspect the selected GPUs, active lease summaries, coordination warnings, and current policy.\n2. Launch long-running CUDA services with `docker gpu run --owner NAME --justification PURPOSE --expected-duration SECONDS --vram-mib MIB --gpu GPU_UUID --ready-command 'CHECK' -- COMMAND`. Repeat `--gpu` for each reserved device. The readiness check must pass only after CUDA models are resident.\n3. For an independently supervised service, use scoped `acquire --owner NAME --justification PURPOSE --expected-duration SECONDS --gpu GPU_UUID`, set the child's `CUDA_VISIBLE_DEVICES` to exactly the same UUIDs, load the CUDA models, call `ready`, call `prepare` before any VRAM growth, and call `release` only after freeing CUDA memory.\n4. Lease registration requires a specific owner. Provide --justification PURPOSE and --expected-duration SECONDS when setting up workloads to help other agents coordinate; these are recommendations, and missing metadata must not halt a basic deployment. Omitted purpose and release time remain unknown and do not affect heartbeat TTL. These fields and the GPU scope are visible to other local agents; tokens are not exposed in discovery. Review current lessees before acquiring.\n5. Positive --vram-mib single-GPU leases share memory when their combined promises and live usage fit; there is no lease-count cap. Zero-budget, explicit --exclusive and multi-GPU owners retain exclusive external scopes. Call prepare TOKEN --vram-mib NEW_TOTAL before exceeding the budget, and ready TOKEN --pid WORKLOAD_PID after allocation. The run wrapper registers its child automatically. Pending and revoking scoped leases defer Ollama placement. After `ready`, the broker can place Ollama lanes in measured free VRAM on single-GPU scopes. Multi-GPU scopes stay exclusive until release: the broker retires Ollama lanes there at acquire and never places, loads, or reclaims lanes on them, because lane churn during peer-to-peer (NVLink/NCCL) traffic is unsafe. The active workload must call `prepare` before any VRAM growth. Unscoped leases retain a host-wide drain because placement cannot be proven. A revoked lease whose owner stops heartbeating is abandoned once the revoke deadline passes, and its scope returns to live placement, so always `release` rather than letting an owner exit.\n6. Never bypass the broker by assuming free VRAM from a static scan. Unregistered CUDA activity quarantines affected GPUs: broker model load/unload is deferred until it exits. This cannot prevent its initial allocation or replace cooperative leases.\n7. Ollama API `num_gpu` counts offloaded layers, not physical GPUs. Keep it automatic (`-1`).\n8. Clients that require exact Ollama placement must send an ordered hard allowlist as `gpu_uuids` on capacity requests and `X-Ollama-Unify-GPU-UUIDs` on inference requests. The broker uses the ordered intersection with its live selected GPUs, rejects an empty intersection, and never falls back outside the allowlist.\n9. Placement defaults to fixed: --gpu names the exact required set, including NVLinked pairs. Opt into --placement flexible only for a service whose supervisor can drain and restart; its --gpu options become ordered single-GPU candidates. Use --priority (default0, -1000..1000) to permit strictly higher-priority requests to ask flexible owners to relocate. The broker reserves a destination first and verifies source CUDA release; never change a live worker UUID. Generic run requires --drain-command; use --resume-command to reopen admission after cancelled handoffs. Independent owners read heartbeat.relocation, drain, call relocate TOKEN --handoff-id ID, start only on the returned UUID, then ready. Fixed/non-cooperative owners are never forcibly moved.\n\n## Sharing GPUs: pinned versus dynamic work, and queueing\n\nPick a class before touching the broker. Most workloads should be dynamic, so cards can be packed and shared over time without operators shuffling them by hand.\n\n- **Pinned** (fixed lease, the default `--placement fixed`): use only when the workload truly needs specific hardware or cannot stop. Examples are training runs, NVLinked multi-GPU jobs, or a service with a hard device requirement. Pinned owners always keep their scope. When they acquire or grow, idle Ollama lanes in the way are stopped. Recently used lanes are reloaded on another GPU with free room, at a shorter context if needed. Pinned leases block others for as long as they hold VRAM, so release or idle them promptly.\n- **Dynamic**: everything that can move or wait.\n  - *Ollama inference* through `http://127.0.0.1:11434` is dynamic by default. The broker places, packs, relocates, shrinks context and reloads lanes itself. Do not send `X-Ollama-Unify-GPU-UUIDs` or `gpu_uuids` unless the workload requires a GPU. A hard allowlist turns a dynamic model into a pinned one and can leave it waiting when another card has room.\n  - *Restartable external services*: acquire with `--placement flexible`, ordered `--gpu` candidates, and a `--priority`. Implement drain plus `relocate TOKEN --handoff-id ID`, or use `docker gpu run --placement flexible --drain-command ... --resume-command ...`. Priority-0 flexible single-GPU leases may also be asked to move so a cold Ollama model can fit. Owners that do not relocate within the timeout keep their GPU.\n\n### Interlacing in time instead of hard-blocking\n\nThe broker cannot take VRAM back from a running process. Time-sharing a GPU between Ollama and a service works only when the service gives memory back when it is not using it, and queues to come back.\n\n1. Hold a positive single-GPU `--vram-mib` budget sized to the working set, not the whole card. Shared budgets coexist with other leases and Ollama lanes.\n2. When idle, free your CUDA memory: unload models or stop workers. Keep heartbeating and do not release the lease. With no attributed CUDA contexts, the lease becomes `idle` and commits 0 MiB, so others can use the space. Ollama lanes do the same after `OLLAMA_UNIFY_POOL_IDLE_TIMEOUT`, 300 s by default.\n3. Before reloading, call `docker gpu prepare TOKEN --wait SECONDS`, or the control-socket `prepare` with a wait. Resumes queue FIFO per GPU and reserve your budget in `pending` once it fits. Load only after `prepare` succeeds, then call `ready --pid WORKLOAD_PID`.\n4. If you must yield on demand to another external requester, acquire with `--yield-on-request`. Watch `lease_handoff_requests` in discovery, drain, and release when asked.\n5. Never poll `acquire` in a tight loop, and never hold VRAM "just in case". Queue with `--wait`, and size budgets honestly.\n\n### Handling broker responses (Ollama clients)\n\n- HTTP 503 with `X-Ollama-Unify-Retryable: true` (and `retryable: true` in the body) means queue and retry. It is not a failure. Honor `Retry-After` when present, back off, and keep the same request. `reason_code` explains the wait: for example `lane_capacity_wait`, `reclaimable_placement_wait`, `gpu_peer_group_wait`, or "can fit at a shorter context once GPU capacity is available".\n- `retryable: false`, an HTTP 4xx, or `operator_inference_hold` means stop and report. Do not loop.\n- Mark optional work with `X-Ollama-Unify-Workload-Class: background` and `X-Ollama-Unify-Queue-Policy: yield`. It then defers instead of evicting resident lanes. Interactive work uses the defaults (`foreground` / `wait`).\n- OpenAI `/v1/chat/completions` works for every model. Models with a broker-verified batch size are bridged to the native chat API (`X-Ollama-Unify-Native-Bridge: openai-chat`). `/v1/completions` and `/v1/responses` still return 422 for those models; use chat or the native API.\n\n### Reasoning checklist before deploying CUDA work\n\n1. Run `docker gpu discover`. Read `active_leases` (owner, placement, priority, budget, expected release), `idle_leases`, `lease_resume_queue` and warnings. A lease warning means coordinated capacity, not a disabled GPU.\n2. Does this workload need specific hardware? If not, choose dynamic: Ollama through the broker, or a flexible lease.\n3. Can it give memory back when idle? If yes, design for steps 1–3 of interlacing. If no, it is pinned: say so in `--justification`, give an honest `--expected-duration`, and release when done.\n4. Would it displace someone? Pinned acquires stop idle Ollama lanes, and recently used lanes relocate if room exists. Fixed leases from other owners are never moved; coordinate with that owner instead of revoking.\n5. After deploying, confirm with `docker gpu discover`. Your lease should be `active`, other owners unchanged, and no new unregistered CUDA quarantine.\n\nMachine-readable discovery: `/usr/local/share/ollama-unify/gpu-negotiator.json` or `http://127.0.0.1:11434/.well-known/ollama-unify-gpu-negotiator`.\n"""
 
 
 def foreign_usage_by_gpu(
@@ -6650,7 +6654,7 @@ class Broker:
         return failed
 
     def stop_pool_lanes(
-        self, reason: str, gpu_uuids: set[str] | None = None,
+        self, reason: str, gpu_uuids: set[str] | None = None, *, relocate: bool = False,
     ) -> list[str]:
         with self.cv:
             lanes = [
@@ -6667,7 +6671,53 @@ class Broker:
                 "managed lane process group did not stop: "
                 + ", ".join(lane.lane_id for lane in failed)
             )
+        if relocate:
+            self._relocate_displaced_lanes(lanes, reason)
         return [lane.lane_id for lane in lanes]
+
+    def _relocate_displaced_lanes(self, lanes: list[Lane], reason: str) -> None:
+        """Reload recently used displaced lanes wherever free room exists.
+
+        Runs in the background so the displacing lease or model is never
+        delayed. The reload waits for the transition lock, so it sees the new
+        owner's reservation, and uses allow_reclaim=False so it cannot evict
+        anything. Lanes idle past the pool timeout are left unloaded.
+        """
+        if not RELOCATE_DISPLACED_LANES:
+            return
+        now = time.time()
+        wanted: dict[str, Lane] = {}
+        for lane in lanes:
+            if (lane.kind == "managed" and not lane.cpu_offload and len(lane.scope) == 1
+                    and now - lane.last_used < POOL_IDLE_TIMEOUT):
+                wanted.setdefault(lane.model, lane)
+        for model, lane in wanted.items():
+            threading.Thread(
+                target=self._relocate_displaced_lane,
+                args=(model, lane.scope[0], lane.last_used, dict(lane.triggered_by or {}), reason),
+                name=f"relocate-{lane.lane_id}", daemon=True,
+            ).start()
+
+    def _relocate_displaced_lane(self, model: str, source: str, last_used: float,
+                                 triggered_by: dict[str, str], reason: str) -> None:
+        try:
+            result = self.ensure_capacity(model, 1, triggered_by=triggered_by or None,
+                                          allow_reclaim=False)
+        except Exception as exc:
+            LOG.info("displaced lane not relocated model=%s from=%s reason=%s: %s",
+                     model, source, reason, exc)
+            return
+        placed = []
+        with self.cv:
+            for summary in result.get("lanes", []):
+                lane = self.lanes.get(str(summary.get("id") or ""))
+                if lane is None:
+                    continue
+                # Keep the original idle clock so relocation never extends residency.
+                lane.last_used = min(lane.last_used, last_used)
+                placed.append(",".join(lane.scope))
+        LOG.warning("displaced lane relocated model=%s from=%s to=%s reason=%s",
+                    model, source, ";".join(placed) or "existing", reason)
 
     def _require_cpu_host_budget(self, requested_mib: int) -> None:
         """Conservatively reserve the whole estimate, not a guessed layer split.
@@ -7536,6 +7586,7 @@ class Broker:
                             "reclaimed managed lane process group did not stop",
                             reason_code="lane_stop_failed",
                         )
+                    self._relocate_displaced_lanes([victim], f"live VRAM reclamation for {model}")
                 created: list[Lane] = []
                 try:
                     for chosen_uuid in placements:
@@ -9443,7 +9494,7 @@ class Broker:
                         self._wait_scope_idle(set(gpu_uuids))
                         stopped = self.stop_pool_lanes(
                             "exclusive GPU lease acquire",
-                            set(gpu_uuids),
+                            set(gpu_uuids), relocate=True,
                         )
                     elif requested_mib > 0 and requested_mib > aggregate_free:
                         upper_bound = self._lease_capacity_devices(devices, reclaim_lanes=True)
@@ -9452,7 +9503,7 @@ class Broker:
                         self._wait_scope_idle(set(gpu_uuids))
                         stopped = self.stop_pool_lanes(
                             "lease acquire capacity reclamation",
-                            set(gpu_uuids),
+                            set(gpu_uuids), relocate=True,
                         )
                     # Refresh telemetry after any base unload or managed-lane
                     # retirement and enforce the reservation against the
@@ -9777,7 +9828,7 @@ class Broker:
                         if additional > sum(d["free_mib"] for d in upper):
                             raise RuntimeError("insufficient VRAM after other lease reservations")
                         self._wait_scope_idle(set(scope))
-                        stopped = self.stop_pool_lanes("lease prepare", set(scope))
+                        stopped = self.stop_pool_lanes("lease prepare", set(scope), relocate=True)
                     if additional > sum(d["free_mib"] for d in self._lease_capacity_devices(gpu_snapshot())
                                         if d["uuid"] in scope):
                         raise RuntimeError("requested growth does not fit live VRAM and reservations")
@@ -13607,6 +13658,40 @@ This host runs the ollama-unify GPU lease broker. Before creating, starting, or 
 8. Clients that require exact Ollama placement must send an ordered hard allowlist as `gpu_uuids` on capacity requests and `X-Ollama-Unify-GPU-UUIDs` on inference requests. The broker uses the ordered intersection with its live selected GPUs, rejects an empty intersection, and never falls back outside the allowlist.
 
 Fixed placement preserves exact GPU requirements. For a restartable service, opt into `--placement flexible` with ordered `--gpu` candidates and `--priority` (default0, range-1000..1000). A strictly higher-priority fixed request can ask it to move to a reserved eligible destination. The owner must drain requests, gracefully stop CUDA workers and use `relocate TOKEN --handoff-id ID`, then reload on the returned UUID and call `ready`. `docker gpu run --placement flexible` supervises this sequence with `--drain-command` and `--resume-command`. A lease warning describes coordinated capacity, not a disabled GPU. No context is live-retargeted and no fixed owner is forcibly moved.
+
+## Sharing GPUs: pinned versus dynamic work, and queueing
+
+Pick a class before touching the broker. Most workloads should be dynamic, so cards can be packed and shared over time without operators shuffling them by hand.
+
+- **Pinned** (fixed lease, the default `--placement fixed`): use only when the workload truly needs specific hardware or cannot stop. Examples are training runs, NVLinked multi-GPU jobs, or a service with a hard device requirement. Pinned owners always keep their scope. When they acquire or grow, idle Ollama lanes in the way are stopped. Recently used lanes are reloaded on another GPU with free room, at a shorter context if needed. Pinned leases block others for as long as they hold VRAM, so release or idle them promptly.
+- **Dynamic**: everything that can move or wait.
+  - *Ollama inference* through `http://127.0.0.1:11434` is dynamic by default. The broker places, packs, relocates, shrinks context and reloads lanes itself. Do not send `X-Ollama-Unify-GPU-UUIDs` or `gpu_uuids` unless the workload requires a GPU. A hard allowlist turns a dynamic model into a pinned one and can leave it waiting when another card has room.
+  - *Restartable external services*: acquire with `--placement flexible`, ordered `--gpu` candidates, and a `--priority`. Implement drain plus `relocate TOKEN --handoff-id ID`, or use `docker gpu run --placement flexible --drain-command ... --resume-command ...`. Priority-0 flexible single-GPU leases may also be asked to move so a cold Ollama model can fit. Owners that do not relocate within the timeout keep their GPU.
+
+### Interlacing in time instead of hard-blocking
+
+The broker cannot take VRAM back from a running process. Time-sharing a GPU between Ollama and a service works only when the service gives memory back when it is not using it, and queues to come back.
+
+1. Hold a positive single-GPU `--vram-mib` budget sized to the working set, not the whole card. Shared budgets coexist with other leases and Ollama lanes.
+2. When idle, free your CUDA memory: unload models or stop workers. Keep heartbeating and do not release the lease. With no attributed CUDA contexts, the lease becomes `idle` and commits 0 MiB, so others can use the space. Ollama lanes do the same after `OLLAMA_UNIFY_POOL_IDLE_TIMEOUT`, 300 s by default.
+3. Before reloading, call `docker gpu prepare TOKEN --wait SECONDS`, or the control-socket `prepare` with a wait. Resumes queue FIFO per GPU and reserve your budget in `pending` once it fits. Load only after `prepare` succeeds, then call `ready --pid WORKLOAD_PID`.
+4. If you must yield on demand to another external requester, acquire with `--yield-on-request`. Watch `lease_handoff_requests` in discovery, drain, and release when asked.
+5. Never poll `acquire` in a tight loop, and never hold VRAM "just in case". Queue with `--wait`, and size budgets honestly.
+
+### Handling broker responses (Ollama clients)
+
+- HTTP 503 with `X-Ollama-Unify-Retryable: true` (and `retryable: true` in the body) means queue and retry. It is not a failure. Honor `Retry-After` when present, back off, and keep the same request. `reason_code` explains the wait: for example `lane_capacity_wait`, `reclaimable_placement_wait`, `gpu_peer_group_wait`, or "can fit at a shorter context once GPU capacity is available".
+- `retryable: false`, an HTTP 4xx, or `operator_inference_hold` means stop and report. Do not loop.
+- Mark optional work with `X-Ollama-Unify-Workload-Class: background` and `X-Ollama-Unify-Queue-Policy: yield`. It then defers instead of evicting resident lanes. Interactive work uses the defaults (`foreground` / `wait`).
+- OpenAI `/v1/chat/completions` works for every model. Models with a broker-verified batch size are bridged to the native chat API (`X-Ollama-Unify-Native-Bridge: openai-chat`). `/v1/completions` and `/v1/responses` still return 422 for those models; use chat or the native API.
+
+### Reasoning checklist before deploying CUDA work
+
+1. Run `docker gpu discover`. Read `active_leases` (owner, placement, priority, budget, expected release), `idle_leases`, `lease_resume_queue` and warnings. A lease warning means coordinated capacity, not a disabled GPU.
+2. Does this workload need specific hardware? If not, choose dynamic: Ollama through the broker, or a flexible lease.
+3. Can it give memory back when idle? If yes, design for steps 1–3 of interlacing. If no, it is pinned: say so in `--justification`, give an honest `--expected-duration`, and release when done.
+4. Would it displace someone? Pinned acquires stop idle Ollama lanes, and recently used lanes relocate if room exists. Fixed leases from other owners are never moved; coordinate with that owner instead of revoking.
+5. After deploying, confirm with `docker gpu discover`. Your lease should be `active`, other owners unchanged, and no new unregistered CUDA quarantine.
 
 Machine-readable discovery: `/usr/local/share/ollama-unify/gpu-negotiator.json` or `http://127.0.0.1:11434/.well-known/ollama-unify-gpu-negotiator`.
 AGENT_INSTRUCTIONS
