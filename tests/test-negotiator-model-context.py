@@ -1354,7 +1354,26 @@ class ModelContextIntegrationTests(unittest.TestCase):
             self.assertEqual(leases['pinned-0'], ['GPU-large-0'])
             self.assertEqual(leases['fixed-1'], ['GPU-large-1'])
 
-    def test_fitted_graph_context_is_capped_and_placed_on_the_fullest_gpu_that_holds_it(self):
+    def test_opt_in_context_ceiling_places_on_the_fullest_gpu_that_holds_it(self):
+        p = self.pool
+        gib = 1024 ** 3
+        tags = [{'name': 'fixture-graph:latest', 'model': 'fixture-graph:latest', 'size': 30 * gib,
+                 'capabilities': ['completion'], 'model_info': INKLING_INFO}]
+        with p.PoolHarness(HELPER, FIXTURE_BIN, max_servers=3, tags=tags, runner_vram_mib=1024,
+                           auto_model_context=True,
+                           extra_env={'OLLAMA_UNIFY_CONTEXT_FIT_MAX': '131072'}) as case:
+            for gpu, mib in (('GPU-large-0', 8000), ('GPU-large-1', 25000)):
+                lease = p.control(case.socket_path, {'action': 'acquire', 'owner': 'pinned-' + gpu,
+                                                     'gpu_uuids': [gpu], 'requested_mib': mib, 'ttl': 60})['lease']
+                p.control(case.socket_path, {'action': 'ready', 'token': lease['token']})
+            code, graph, _ = case.capacity('fixture-graph:latest')
+            self.assertEqual(code, 200, graph)
+            lane = graph['lanes'][0]
+            self.assertEqual(lane['resolved_context_length'], 131072)
+            # GPU-large-0 is fuller than the empty GPU-large-2 yet holds the capped context.
+            self.assertEqual(lane['gpu_uuids'], ['GPU-large-0'])
+
+    def test_broker_imposes_no_context_ceiling_by_default(self):
         p = self.pool
         gib = 1024 ** 3
         tags = [{'name': 'fixture-graph:latest', 'model': 'fixture-graph:latest', 'size': 30 * gib,
@@ -1368,9 +1387,10 @@ class ModelContextIntegrationTests(unittest.TestCase):
             code, graph, _ = case.capacity('fixture-graph:latest')
             self.assertEqual(code, 200, graph)
             lane = graph['lanes'][0]
-            self.assertEqual(lane['resolved_context_length'], 131072)
-            # GPU-large-0 is fuller than the empty GPU-large-2 yet holds the capped context.
-            self.assertEqual(lane['gpu_uuids'], ['GPU-large-0'])
+            # The harness owns session context; the broker fits the most the
+            # hardware holds, which takes the emptiest GPU.
+            self.assertGreater(lane['resolved_context_length'], 131072)
+            self.assertEqual(lane['gpu_uuids'], ['GPU-large-2'])
 
     def test_hot_reload_keeps_resident_lanes_and_leases_on_several_gpus(self):
         p = self.pool

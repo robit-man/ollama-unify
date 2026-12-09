@@ -1524,7 +1524,11 @@ CONTEXT_FIT_MIN = max(4096, env_int("OLLAMA_UNIFY_CONTEXT_FIT_MIN", 32768))
 CONTEXT_FIT_STEP = 4096
 # Dynamic lanes must not grow their KV cache to fill an empty GPU: a fitted
 # context is capped so pinned leases and other lanes keep room alongside.
-CONTEXT_FIT_MAX = max(CONTEXT_FIT_MIN, env_int("OLLAMA_UNIFY_CONTEXT_FIT_MAX", 131072))
+# The client harness owns its session context; the broker only fits what the
+# hardware holds, up to the model's verified window. An operator may opt in
+# to a ceiling with OLLAMA_UNIFY_CONTEXT_FIT_MAX; 0 (the default) is none.
+CONTEXT_FIT_MAX = env_int("OLLAMA_UNIFY_CONTEXT_FIT_MAX", 0) or 1 << 30
+CONTEXT_FIT_MAX = max(CONTEXT_FIT_MIN, CONTEXT_FIT_MAX)
 CONTEXT_FIT_HEADROOM_MIB = env_int("OLLAMA_UNIFY_CONTEXT_FIT_HEADROOM_MIB", 4096)
 MODEL_CONTEXT_LOCK = threading.RLock()
 CONTEXT_PROFILE_UNSET = object()

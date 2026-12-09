@@ -425,7 +425,7 @@ class PoolHarness:
                  cpu_only=False, max_context=0, idle_timeout=30,
                  runner_vram_by_gpu=None, runner_gpu_scope=None,
                  partial_gpu_residency=False, auto_model_context=False,
-                 model_info=None, runner_context_length=None):
+                 model_info=None, runner_context_length=None, extra_env=None):
         self.profile = profile
         self.selected_gpus = selected_gpus or [
             "GPU-large-0", "GPU-large-1", "GPU-large-2",
@@ -459,6 +459,7 @@ class PoolHarness:
         self.runner_gpu_scope = runner_gpu_scope
         self.partial_gpu_residency = partial_gpu_residency
         self.auto_model_context = auto_model_context
+        self.extra_env = dict(extra_env or {})
         self.model_info = model_info
         self.runner_context_length = runner_context_length
 
@@ -556,6 +557,7 @@ class PoolHarness:
                 self.client_lane_history_limit
             ),
         })
+        env.update(self.extra_env)
         if self.runner_context_length is not None:
             env["MOCK_OLLAMA_CONTEXT_LENGTH"] = str(self.runner_context_length)
         if self.runner_gpu_scope is not None:
