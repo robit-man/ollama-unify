@@ -1307,6 +1307,31 @@ class ModelContextIntegrationTests(unittest.TestCase):
             self.assertGreaterEqual(moved['resolved_context_length'], 32768)
             self.assertLessEqual(moved['reserved_mib'], 81920 - 3072 - 60000)
 
+    def test_idle_lane_with_nowhere_to_move_yields_to_an_oversized_graph_model(self):
+        p = self.pool
+        gib = 1024 ** 3
+        tags = [{'name': 'fixture-lane:latest', 'model': 'fixture-lane:latest', 'size': 8 * gib,
+                 'capabilities': ['completion'], 'model_info': INFO},
+                {'name': 'fixture-graph:latest', 'model': 'fixture-graph:latest', 'size': 30 * gib,
+                 'capabilities': ['completion'], 'model_info': INKLING_INFO}]
+        with p.PoolHarness(HELPER, FIXTURE_BIN, max_servers=3, tags=tags, runner_vram_mib=1024,
+                           auto_model_context=True) as case:
+            for gpu, mib in (('GPU-large-0', 20000), ('GPU-large-1', 75000), ('GPU-large-2', 75000)):
+                lease = p.control(case.socket_path, {'action': 'acquire', 'owner': 'fixed-' + gpu,
+                                                     'gpu_uuids': [gpu], 'requested_mib': mib, 'ttl': 60})['lease']
+                p.control(case.socket_path, {'action': 'ready', 'token': lease['token']})
+            code, lane, _ = case.capacity('fixture-lane:latest', gpu_uuids=['GPU-large-0'])
+            self.assertEqual(code, 200, lane)
+            started = time.monotonic()
+            code, graph, _ = case.capacity('fixture-graph:latest')
+            self.assertEqual(code, 200, graph)
+            self.assertLess(time.monotonic() - started, 30)
+            lanes = {item['model']: item for item in p.managed_lanes(case.status())}
+            self.assertEqual(list(lanes), ['fixture-graph:latest'])
+            self.assertEqual(lanes['fixture-graph:latest']['gpu_uuids'], ['GPU-large-0'])
+            leases = {item['owner']: item['gpu_uuids'] for item in case.status()['leases']}
+            self.assertEqual(len(leases), 3)
+
     def test_lane_displaced_by_a_fixed_lease_reloads_on_a_gpu_with_room(self):
         p = self.pool
         gib = 1024 ** 3

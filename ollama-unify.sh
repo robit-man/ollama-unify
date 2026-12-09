@@ -6216,6 +6216,57 @@ class Broker:
                 device["free_mib"] = min(device["free_mib"], lease_capacity[device["uuid"]])
         return available
 
+    def _evict_idle_lanes_for_graph_fit(
+        self, model: str, required_mib: int, gpu_uuids: tuple[str, ...] | None, headroom: int,
+    ) -> bool:
+        """Stop the fewest idle dynamic lanes that let a fitted graph model load.
+
+        An idle managed lane holds no work, so it yields to a live request the
+        same way the ordinary placement path reclaims one. Busy, loading,
+        multi-GPU and policy-blocked lanes are never chosen.
+        """
+        with self.cv:
+            blocked = self._ollama_blocked_gpus_locked() | self._peer_reserved_gpus_locked()
+            queued = {waiter.model for waiter in self.waiters if waiter.model != model}
+            idle_by_gpu: dict[str, list[Lane]] = {}
+            for lane in self.lanes.values():
+                if (lane.kind == "managed" and lane.model != model and len(lane.scope) == 1
+                        and lane.in_flight == 0 and not lane.loading and not lane.retiring
+                        and not getattr(lane, "cpu_offload", False)
+                        and lane.scope[0] not in blocked and lane.model not in queued
+                        and (gpu_uuids is None or lane.scope[0] in gpu_uuids)):
+                    idle_by_gpu.setdefault(lane.scope[0], []).append(lane)
+        best: tuple[int, list[Lane]] | None = None
+        for gpu, lanes in idle_by_gpu.items():
+            lanes.sort(key=lambda lane: (lane.last_used, lane.created_at))
+            for count in range(1, len(lanes) + 1):
+                chosen = lanes[:count]
+                devices = self._placement_devices(blocked, reclaiming={lane.lane_id for lane in chosen})
+                free = next((int(d["free_mib"]) for d in devices if d.get("uuid") == gpu), None)
+                if free is not None and self._fit_context_to_capacity(
+                        model, required_mib, free - headroom) is not None:
+                    cost = sum(lane.reserved_mib for lane in chosen)
+                    if best is None or cost < best[0]:
+                        best = (cost, chosen)
+                    break
+        if best is None:
+            return False
+        victims = best[1]
+        with self.cv:
+            if any(lane.in_flight or lane.loading or lane.retiring for lane in victims):
+                return False
+            for lane in victims:
+                lane.retiring = True
+            self.cv.notify_all()
+        LOG.warning("idle lanes yield to %s: %s", model,
+                    ", ".join(f"{lane.lane_id}({lane.model})" for lane in victims))
+        failed = self._stop_lanes(victims, f"idle lane yields to {model}")
+        if failed:
+            raise CapacityError("reclaimed managed lane process group did not stop",
+                                reason_code="lane_stop_failed")
+        self._relocate_displaced_lanes(victims, f"idle lane yields to {model}")
+        return True
+
     def _fit_context_to_capacity(self, model: str, required_mib: int, free_mib: int) -> int | None:
         with MODEL_CONTEXT_LOCK:
             profile = effective_model_context_profile(model)
@@ -7435,7 +7486,26 @@ class Broker:
                           and MODEL_CONTEXT_RESOLUTIONS.get(model, {}).get("graph_batch_tokens")):
                         smallest = self._reservation_at_context(model, required_mib, CONTEXT_FIT_MIN)
                         if smallest is not None:
-                            self._tetris_make_room(model, smallest + headroom, gpu_uuids, check_active)
+                            # Keep idle lanes warm by moving them first; an idle
+                            # lane that cannot move yields to this request before
+                            # any external owner is asked to relocate.
+                            self._tetris_make_room(model, smallest + headroom, gpu_uuids, check_active,
+                                                   include_leases=False)
+                            fitted_gpu = self._fit_cold_graph_singleton(model, required_mib, gpu_uuids, headroom)
+                            if fitted_gpu is None and self._evict_idle_lanes_for_graph_fit(
+                                    model, required_mib, gpu_uuids, headroom):
+                                fitted_gpu = self._fit_cold_graph_singleton(
+                                    model, required_mib, gpu_uuids, headroom)
+                            if fitted_gpu is None:
+                                self._tetris_make_room(model, smallest + headroom, gpu_uuids, check_active)
+                                fitted_gpu = self._fit_cold_graph_singleton(
+                                    model, required_mib, gpu_uuids, headroom)
+                            if fitted_gpu is not None:
+                                with MODEL_CONTEXT_LOCK:
+                                    profile_data = self._model_profile(model)
+                                    expected_profile = effective_model_context_profile(model)
+                                    expected_profile = dict(expected_profile) if expected_profile else None
+                                required_mib, capabilities = profile_data
                 if selected_devices and required_mib > max(
                     int(device.get("total_mib") or 0)
                     for device in selected_devices
