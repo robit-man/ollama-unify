@@ -8,6 +8,7 @@ import json
 import math
 import os
 import pathlib
+import signal
 import sys
 import threading
 import time
@@ -1327,6 +1328,66 @@ class ModelContextIntegrationTests(unittest.TestCase):
             leases = {lease['owner']: lease['gpu_uuids'] for lease in case.status()['leases']}
             self.assertEqual(leases['pinned-0'], ['GPU-large-0'])
             self.assertEqual(leases['fixed-1'], ['GPU-large-1'])
+
+    def test_fitted_graph_context_is_capped_and_placed_on_the_fullest_gpu_that_holds_it(self):
+        p = self.pool
+        gib = 1024 ** 3
+        tags = [{'name': 'fixture-graph:latest', 'model': 'fixture-graph:latest', 'size': 30 * gib,
+                 'capabilities': ['completion'], 'model_info': INKLING_INFO}]
+        with p.PoolHarness(HELPER, FIXTURE_BIN, max_servers=3, tags=tags, runner_vram_mib=1024,
+                           auto_model_context=True) as case:
+            for gpu, mib in (('GPU-large-0', 8000), ('GPU-large-1', 25000)):
+                lease = p.control(case.socket_path, {'action': 'acquire', 'owner': 'pinned-' + gpu,
+                                                     'gpu_uuids': [gpu], 'requested_mib': mib, 'ttl': 60})['lease']
+                p.control(case.socket_path, {'action': 'ready', 'token': lease['token']})
+            code, graph, _ = case.capacity('fixture-graph:latest')
+            self.assertEqual(code, 200, graph)
+            lane = graph['lanes'][0]
+            self.assertEqual(lane['resolved_context_length'], 131072)
+            # GPU-large-0 is fuller than the empty GPU-large-2 yet holds the capped context.
+            self.assertEqual(lane['gpu_uuids'], ['GPU-large-0'])
+
+    def test_hot_reload_keeps_resident_lanes_and_leases_on_several_gpus(self):
+        p = self.pool
+        gib = 1024 ** 3
+        tags = [{'name': name, 'model': name, 'size': 8 * gib, 'capabilities': ['completion']}
+                for name in ('fixture-small:latest', 'fixture-other:latest')]
+        with p.PoolHarness(HELPER, FIXTURE_BIN, max_servers=3, tags=tags, runner_vram_mib=1024) as case:
+            lease = p.control(case.socket_path, {'action': 'acquire', 'owner': 'pinned-2',
+                                                 'gpu_uuids': ['GPU-large-2'], 'requested_mib': 20000,
+                                                 'ttl': 60})['lease']
+            p.control(case.socket_path, {'action': 'ready', 'token': lease['token']})
+            for model, gpu in (('fixture-small:latest', 'GPU-large-0'), ('fixture-other:latest', 'GPU-large-1')):
+                code, payload, _ = case.capacity(model, gpu_uuids=[gpu])
+                self.assertEqual(code, 200, payload)
+            before = {lane['id']: (lane['model'], lane['gpu_uuids']) for lane in p.managed_lanes(case.status())}
+            starts = len([e for e in p.events(case.event_log) if e['kind'] == 'start'])
+            broker_pid = case.daemon.pid
+            os.kill(broker_pid, signal.SIGHUP)
+
+            log_path = os.path.join(case.temp_dir, 'broker.stderr.log')
+
+            def reloaded():
+                with open(log_path) as log:
+                    if 'hot reload adopted 2 managed lanes (0 retired' not in log.read():
+                        return False
+                try:
+                    status = case.status()
+                except (OSError, ValueError):
+                    return False
+                return {lane['id']: (lane['model'], lane['gpu_uuids'])
+                        for lane in p.managed_lanes(status)} == before
+            p.wait_until(reloaded, 'broker re-executes and re-adopts its lanes', timeout=20)
+            self.assertFalse(os.path.exists(os.path.join(case.temp_dir, 'lane-handoff.json')))
+            self.assertIsNone(case.daemon.poll())
+            self.assertEqual(case.daemon.pid, broker_pid)
+            self.assertEqual(len([e for e in p.events(case.event_log) if e['kind'] == 'start']), starts)
+            self.assertFalse([e for e in p.events(case.event_log) if e['kind'] == 'stop'])
+            leases = {item['owner']: item['gpu_uuids'] for item in case.status()['leases']}
+            self.assertEqual(leases['pinned-2'], ['GPU-large-2'])
+            code, payload, headers = p.chat(case.proxy_port, 'fixture-small:latest', 'after-reload')
+            self.assertEqual(code, 200, payload)
+            self.assertIn(headers['X-Ollama-Unify-Lane'], before)
 
     def test_unknown_resource_geometry_returns_actionable_failure_without_start(self):
         p = self.pool

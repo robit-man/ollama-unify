@@ -1522,6 +1522,9 @@ MODEL_CONTEXT_RESOLUTIONS: dict[str, dict] = {}
 CAPACITY_FIT_CONTEXTS: dict[str, int] = {}
 CONTEXT_FIT_MIN = max(4096, env_int("OLLAMA_UNIFY_CONTEXT_FIT_MIN", 32768))
 CONTEXT_FIT_STEP = 4096
+# Dynamic lanes must not grow their KV cache to fill an empty GPU: a fitted
+# context is capped so pinned leases and other lanes keep room alongside.
+CONTEXT_FIT_MAX = max(CONTEXT_FIT_MIN, env_int("OLLAMA_UNIFY_CONTEXT_FIT_MAX", 131072))
 CONTEXT_FIT_HEADROOM_MIB = env_int("OLLAMA_UNIFY_CONTEXT_FIT_HEADROOM_MIB", 4096)
 MODEL_CONTEXT_LOCK = threading.RLock()
 CONTEXT_PROFILE_UNSET = object()
@@ -1537,9 +1540,16 @@ MODEL_GPU_PREFERENCES = env_model_gpu_preferences(
     "OLLAMA_UNIFY_MODEL_GPU_PREFERENCES", SELECTED_GPUS
 )
 OWNER_GPU_SCOPES = env_owner_gpu_scopes("OLLAMA_UNIFY_OWNER_GPU_SCOPES")
+# Hot reload (SIGHUP / systemctl reload) re-executes the broker in place.
+# The PID is unchanged, so managed lane servers stay its children and are
+# re-adopted from this one-shot handoff instead of being unloaded.
+LANE_HANDOFF_MAX_AGE = 300.0
+HOT_RELOAD_LOCK_TIMEOUT = 120.0
 LEASE_STATE_PATH = Path(os.environ.get(
     "OLLAMA_UNIFY_LEASE_STATE", "/var/lib/ollama-unify/leases.json"
 ))
+LANE_HANDOFF_PATH = Path(os.environ.get(
+    "OLLAMA_UNIFY_LANE_HANDOFF", str(LEASE_STATE_PATH.with_name("lane-handoff.json"))))
 MODEL_POLICY_PATH = Path(os.environ.get(
     "OLLAMA_UNIFY_MODEL_POLICY_STATE",
     str(LEASE_STATE_PATH.with_name("model-gpu-policy.json")),
@@ -3723,6 +3733,72 @@ def lease_visibility_warnings(summaries: list[dict[str, Any]]) -> list[str]:
         + "; ".join(visible)
         + "."
     )] if visible else []
+
+
+def process_start_ticks(pid: int) -> int | None:
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return None if fields[0] in ("Z", "X") else int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def process_parent_pid(pid: int) -> int | None:
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def current_boot_id() -> str:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return ""
+
+
+class AdoptedProcess:
+    """A managed lane server inherited across a same-PID hot reload.
+
+    After execv the broker is still the parent, so waitpid reaps it exactly
+    like the original subprocess.Popen.
+    """
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        if self.returncode is not None:
+            return self.returncode
+        try:
+            reaped, status = os.waitpid(self.pid, os.WNOHANG)
+        except ChildProcessError:
+            if process_start_ticks(self.pid) is None:
+                self.returncode = 0
+            return self.returncode
+        if reaped == 0:
+            return None
+        self.returncode = os.waitstatus_to_exitcode(status)
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self.poll() is None:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(str(self.pid), timeout)
+            time.sleep(0.05)
+        return int(self.returncode or 0)
+
+    def send_signal(self, signum: int) -> None:
+        if self.poll() is None:
+            os.kill(self.pid, signum)
+
+    def terminate(self) -> None:
+        self.send_signal(signal.SIGTERM)
+
+    def kill(self) -> None:
+        self.send_signal(signal.SIGKILL)
 
 
 def process_group_alive(process: Any) -> bool:
@@ -6155,7 +6231,7 @@ class Broker:
         floor_mib = configured["extra_vram_mib"] if configured else 0
         info = backend_json("POST", "/api/show", {"model": model}, timeout=10.0).get("model_info", {})
         low = (CONTEXT_FIT_MIN + CONTEXT_FIT_STEP - 1) // CONTEXT_FIT_STEP
-        high = (verified - 1) // CONTEXT_FIT_STEP
+        high = min((verified - 1) // CONTEXT_FIT_STEP, CONTEXT_FIT_MAX // CONTEXT_FIT_STEP)
         fitted = None
         while low <= high:
             middle = (low + high) // 2
@@ -6180,12 +6256,21 @@ class Broker:
         rank = {gpu: index for index, gpu in enumerate(preferred)}
         available = [(device["uuid"], device["free_mib"]) for device in devices
                      if gpu_uuids is None or device["uuid"] in rank]
-        for gpu, free_mib in sorted(available, key=lambda item: (rank.get(item[0], len(rank)), -item[1], item[0])):
+        # Best fit: the fullest GPU that holds the capped context keeps large
+        # holes free for pinned work. Shorter contexts are a last resort and
+        # then take the emptiest GPU to maximize what fits.
+        fits = []
+        for gpu, free_mib in available:
             context = self._fit_context_to_capacity(model, required_mib, free_mib - headroom)
             if context is not None:
-                set_capacity_fit_context(model, context)
-                return gpu
-        return None
+                full = context >= CONTEXT_FIT_MAX
+                fits.append((rank.get(gpu, len(rank)), not full,
+                             free_mib if full else -free_mib, gpu, context))
+        if not fits:
+            return None
+        gpu, context = min(fits)[3:]
+        set_capacity_fit_context(model, context)
+        return gpu
 
     def _require_reclamation_feasible(
         self, gpu_uuids: tuple[str, ...] | None, required_mib: int,
@@ -10491,6 +10576,169 @@ class Broker:
             finally:
                 self.transition.release()
 
+    def write_lane_handoff(self) -> int:
+        """Record live managed lanes for the re-executed broker image."""
+        records = []
+        with self.cv:
+            for lane in self.lanes.values():
+                if (lane.kind != "managed" or lane.loading or lane.retiring
+                        or lane.process is None or lane.process.poll() is not None):
+                    continue
+                ticks = process_start_ticks(lane.process.pid)
+                if ticks is None:
+                    continue
+                records.append({
+                    "lane_id": lane.lane_id, "port": lane.port, "gpu_uuid": lane.gpu_uuid,
+                    "gpu_uuids": list(lane.gpu_uuids), "model": lane.model,
+                    "parallel": lane.parallel, "reserved_mib": lane.reserved_mib,
+                    "reserved_mib_by_gpu": dict(lane.reserved_mib_by_gpu),
+                    "created_at": lane.created_at, "last_used": lane.last_used,
+                    "resolved_context_length": lane.resolved_context_length,
+                    "triggered_by": lane.triggered_by, "context_profile": lane.context_profile,
+                    "openai_context_compatible": lane.openai_context_compatible,
+                    "cpu_offload": lane.cpu_offload, "host_reserved_mib": lane.host_reserved_mib,
+                    "decision": lane.decision, "pid": lane.process.pid, "start_ticks": ticks,
+                })
+            next_lane_id = self.next_lane_id
+        with MODEL_CONTEXT_LOCK:
+            fits = dict(CAPACITY_FIT_CONTEXTS)
+        payload = {
+            "schema": "io.ollama-unify.lane-handoff.v1", "boot_id": current_boot_id(),
+            "broker_pid": os.getpid(), "written_at": time.time(),
+            "next_lane_id": next_lane_id, "capacity_fit_contexts": fits, "lanes": records,
+        }
+        LANE_HANDOFF_PATH.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = LANE_HANDOFF_PATH.with_name(f".{LANE_HANDOFF_PATH.name}.{os.getpid()}.tmp")
+        temp_path.write_text(json.dumps(payload, separators=(",", ":")) + "\n")
+        os.chmod(temp_path, 0o600)
+        os.replace(temp_path, LANE_HANDOFF_PATH)
+        return len(records)
+
+    def adopt_lane_handoff(self) -> list[str]:
+        """Re-adopt lanes after a same-PID hot reload; consume the handoff once.
+
+        A lane is adopted only if its exact process generation is still this
+        broker's child and its server answers. A lane whose context identity no
+        longer matches is retired through the normal guarded stop. A handoff
+        from another PID or boot is ignored: those lanes did not survive.
+        """
+        try:
+            raw = LANE_HANDOFF_PATH.read_text()
+        except FileNotFoundError:
+            return []
+        finally:
+            try:
+                LANE_HANDOFF_PATH.unlink()
+            except FileNotFoundError:
+                pass
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            LOG.error("ignoring unreadable lane handoff")
+            return []
+        if (payload.get("schema") != "io.ollama-unify.lane-handoff.v1"
+                or payload.get("boot_id") != current_boot_id()
+                or payload.get("broker_pid") != os.getpid()
+                or time.time() - float(payload.get("written_at") or 0) > LANE_HANDOFF_MAX_AGE):
+            LOG.warning("ignoring lane handoff from another broker process, boot or time")
+            return []
+        for model, context in (payload.get("capacity_fit_contexts") or {}).items():
+            if type(context) is int:
+                set_capacity_fit_context(str(model), context)
+        adopted: list[Lane] = []
+        retire: list[Lane] = []
+        for record in payload.get("lanes") or []:
+            try:
+                pid = int(record["pid"])
+                if (process_start_ticks(pid) != record["start_ticks"]
+                        or process_parent_pid(pid) != os.getpid() or os.getpgid(pid) != pid):
+                    LOG.warning("hot reload lane %s is no longer this broker's process; skipped",
+                                record.get("lane_id"))
+                    continue
+                port = int(record["port"])
+                model = str(record["model"])
+                lane = Lane(
+                    str(record["lane_id"]), "managed", "127.0.0.1", port, record.get("gpu_uuid"),
+                    model, int(record["parallel"]), int(record["reserved_mib"]),
+                    float(record["created_at"]), float(record["last_used"]), AdoptedProcess(pid),
+                    resolved_context_length=record.get("resolved_context_length"),
+                    triggered_by=record.get("triggered_by"),
+                    gpu_uuids=tuple(record.get("gpu_uuids") or ()),
+                    reserved_mib_by_gpu={str(k): int(v) for k, v in
+                                         (record.get("reserved_mib_by_gpu") or {}).items()},
+                    context_profile=record.get("context_profile"),
+                    openai_context_compatible=bool(record.get("openai_context_compatible", True)),
+                    cpu_offload=bool(record.get("cpu_offload")),
+                    host_reserved_mib=int(record.get("host_reserved_mib") or 0),
+                    decision=bool(record.get("decision")),
+                )
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                LOG.warning("hot reload lane record rejected: %s", exc)
+                continue
+            healthy = True
+            try:
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                connection.request("GET", "/api/version")
+                healthy = connection.getresponse().status == 200
+                connection.close()
+            except (OSError, ValueError, http.client.HTTPException):
+                healthy = False
+            if lane.context_profile is not None:
+                try:
+                    resolve_model_context_profile(model)
+                except Exception:  # noqa: BLE001 - verified below
+                    pass
+            if not healthy or not lane.context_profile_matches():
+                lane.retiring = True
+                retire.append(lane)
+            adopted.append(lane)
+        with self.cv:
+            for lane in adopted:
+                self.lanes[lane.lane_id] = lane
+            numbers = [int(lane.lane_id.rsplit("-", 1)[-1]) for lane in adopted
+                       if lane.lane_id.rsplit("-", 1)[-1].isdigit()]
+            self.next_lane_id = max([self.next_lane_id, int(payload.get("next_lane_id") or 1),
+                                     *(number + 1 for number in numbers)])
+            self.cv.notify_all()
+        if retire:
+            self._stop_lanes(retire, "hot reload verification failed")
+        LOG.warning("hot reload adopted %d managed lanes (%d retired after verification)",
+                    len(adopted) - len(retire), len(retire))
+        return [lane.lane_id for lane in adopted if lane not in retire]
+
+    def hot_reload(self) -> None:
+        """Re-execute the installed broker in place, keeping lanes and leases."""
+        script = os.path.abspath(sys.argv[0])
+        try:
+            test = subprocess.run([sys.executable, script, "self-test"], capture_output=True,
+                                  text=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            LOG.error("hot reload refused: self-test could not run: %s", exc)
+            return
+        if test.returncode != 0:
+            LOG.error("hot reload refused: the installed broker failed its self-test: %s",
+                      (test.stderr or test.stdout)[-2000:])
+            return
+        if not self.transition.acquire(timeout=HOT_RELOAD_LOCK_TIMEOUT):
+            LOG.error("hot reload refused: a GPU transition is still running")
+            return
+        try:
+            with self.cv:
+                self._persist_leases_locked()
+            count = self.write_lane_handoff()
+            LOG.warning("hot reload: re-executing broker with %d managed lanes kept resident", count)
+            for stream in (sys.stdout, sys.stderr):
+                stream.flush()
+            os.execv(sys.executable, [sys.executable, script, *sys.argv[1:]])
+        except Exception:  # noqa: BLE001 - keep serving on the current image
+            LOG.exception("hot reload failed before exec; continuing on the current image")
+            try:
+                LANE_HANDOFF_PATH.unlink()
+            except FileNotFoundError:
+                pass
+        finally:
+            self.transition.release()
+
     def shutdown(self) -> None:
         with self.cv:
             self.stopping.set()
@@ -11858,6 +12106,7 @@ def serve() -> int:
     if control_path.exists() or control_path.is_socket():
         control_path.unlink()
 
+    broker.adopt_lane_handoff()
     ControlHandler.broker = broker
     ProxyHandler.broker = broker
     control = ThreadingUnixServer(CONTROL_SOCKET, ControlHandler)
@@ -11871,8 +12120,12 @@ def serve() -> int:
         threading.Thread(target=control.shutdown, daemon=True).start()
         threading.Thread(target=proxy.shutdown, daemon=True).start()
 
+    def reload(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=broker.hot_reload, name="hot-reload", daemon=True).start()
+
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGHUP, reload)
     threading.Thread(target=control.serve_forever, daemon=True).start()
     threading.Thread(target=broker.capacity_reconciler, daemon=True).start()
     threading.Thread(target=broker.anonymous_watcher, daemon=True).start()
@@ -13948,6 +14201,8 @@ StateDirectory=ollama-unify
 StateDirectoryMode=0750
 ExecStartPre=$SAFETY_NEGOTIATOR_PATH self-test
 ExecStart=$SAFETY_NEGOTIATOR_PATH serve
+# Hot reload: re-exec in place, keeping leases and resident model lanes.
+ExecReload=/bin/kill -HUP \$MAINPID
 # Bring the tray indicator up in eligible desktop sessions with the broker.
 ExecStartPost=-+$SAFETY_TRAY_PATH start-sessions --group $access_group
 Restart=on-failure
