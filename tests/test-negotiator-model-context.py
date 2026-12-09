@@ -1332,6 +1332,32 @@ class ModelContextIntegrationTests(unittest.TestCase):
             leases = {item['owner']: item['gpu_uuids'] for item in case.status()['leases']}
             self.assertEqual(len(leases), 3)
 
+    def test_measured_residency_shrinks_the_reservation_and_admits_a_second_model(self):
+        p = self.pool
+        gib = 1024 ** 3
+        tags = [{'name': name, 'model': name, 'size': 30 * gib, 'capabilities': ['completion'],
+                 'model_info': INFO} for name in ('fixture-a:latest', 'fixture-b:latest')]
+        with p.PoolHarness(HELPER, FIXTURE_BIN, max_servers=3, tags=tags, runner_vram_mib=4096,
+                           auto_model_context=True,
+                           extra_env={'OLLAMA_UNIFY_LEARN_RESIDENCY': '1'}) as case:
+            for gpu in ('GPU-large-1', 'GPU-large-2'):
+                lease = p.control(case.socket_path, {'action': 'acquire', 'owner': 'pinned-' + gpu,
+                                                     'gpu_uuids': [gpu], 'requested_mib': 70000, 'ttl': 60})['lease']
+                p.control(case.socket_path, {'action': 'ready', 'token': lease['token']})
+            code, first, _ = case.capacity('fixture-a:latest', gpu_uuids=['GPU-large-0'])
+            self.assertEqual(code, 200, first)
+            lane = p.managed_lanes(case.status())[0]
+            # 4096 MiB measured -> 110% + 2048 MiB margin, far below the 30 GiB estimate.
+            self.assertEqual(lane['reserved_mib'], 4096 * 110 // 100 + 1 + 2048)
+            with open(os.path.join(case.temp_dir, 'learned-residency.json')) as handle:
+                learned = json.load(handle)['models']['fixture-a:latest']
+            self.assertEqual(learned['observed_mib'], 4096)
+            # The estimate alone would not fit a second 30 GiB model beside the first.
+            code, second, _ = case.capacity('fixture-b:latest', gpu_uuids=['GPU-large-0'])
+            self.assertEqual(code, 200, second)
+            self.assertEqual(sorted(lane['model'] for lane in p.managed_lanes(case.status())),
+                             ['fixture-a:latest', 'fixture-b:latest'])
+
     def test_lane_displaced_by_a_fixed_lease_reloads_on_a_gpu_with_room(self):
         p = self.pool
         gib = 1024 ** 3

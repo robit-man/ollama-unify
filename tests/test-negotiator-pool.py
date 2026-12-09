@@ -496,6 +496,9 @@ class PoolHarness:
             "OLLAMA_UNIFY_LISTEN": f"127.0.0.1:{self.proxy_port}",
             "OLLAMA_UNIFY_SOCKET": self.socket_path,
             "OLLAMA_UNIFY_LEASE_STATE": os.path.join(self.temp_dir, "leases.json"),
+            # Fixture runners report a fixed footprint; measured-residency
+            # learning would erase the contention these cases exercise.
+            "OLLAMA_UNIFY_LEARN_RESIDENCY": "0",
             "OLLAMA_UNIFY_MODEL_POLICY_STATE": os.path.join(self.temp_dir, "model-gpu-policy.json"),
             "OLLAMA_UNIFY_BACKEND_TYPE": "cuda",
             "OLLAMA_UNIFY_SELECTED_GPUS": ",".join(self.selected_gpus),
@@ -713,6 +716,7 @@ def test_existing_pool_contract(helper, fixture_bin):
             "OLLAMA_UNIFY_LISTEN": f"127.0.0.1:{proxy_port}",
             "OLLAMA_UNIFY_SOCKET": socket_path,
             "OLLAMA_UNIFY_LEASE_STATE": os.path.join(temp_dir, "leases.json"),
+            "OLLAMA_UNIFY_LEARN_RESIDENCY": "0",
             "OLLAMA_UNIFY_BACKEND_TYPE": "cuda",
             "OLLAMA_UNIFY_SELECTED_GPUS": "GPU-large-0,GPU-large-1,GPU-large-2",
             "OLLAMA_UNIFY_POOL_ENABLED": "1",

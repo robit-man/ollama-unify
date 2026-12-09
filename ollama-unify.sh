@@ -1554,6 +1554,17 @@ LEASE_STATE_PATH = Path(os.environ.get(
 ))
 LANE_HANDOFF_PATH = Path(os.environ.get(
     "OLLAMA_UNIFY_LANE_HANDOFF", str(LEASE_STATE_PATH.with_name("lane-handoff.json"))))
+# Measured lane residency. Metadata estimates can overstate real VRAM several
+# times (CPU-resident tensors, graph workspace, KV type), which strands GPU
+# memory. After a lane loads, its measured usage plus a margin becomes its
+# reservation and the requirement for later loads of the same artifact.
+LEARNED_RESIDENCY_PATH = Path(os.environ.get(
+    "OLLAMA_UNIFY_LEARNED_RESIDENCY", str(LEASE_STATE_PATH.with_name("learned-residency.json"))))
+LEARN_RESIDENCY = env_bool("OLLAMA_UNIFY_LEARN_RESIDENCY", True)
+RESIDENCY_MARGIN_PERCENT = max(100, env_int("OLLAMA_UNIFY_RESIDENCY_MARGIN_PERCENT", 110))
+RESIDENCY_MARGIN_MIB = max(0, env_int("OLLAMA_UNIFY_RESIDENCY_MARGIN_MIB", 2048))
+LEARNED_RESIDENCY_LOCK = threading.Lock()
+LEARNED_RESIDENCY: dict[str, dict[str, Any]] = {}
 MODEL_POLICY_PATH = Path(os.environ.get(
     "OLLAMA_UNIFY_MODEL_POLICY_STATE",
     str(LEASE_STATE_PATH.with_name("model-gpu-policy.json")),
@@ -2795,6 +2806,63 @@ def foreign_gpu_usage(*, strict: bool = False) -> dict[str, int]:
         if pid not in ollama_pids:
             usage[f"{pid}@{fields[1]}"] = used
     return usage
+
+
+def load_learned_residency() -> None:
+    try:
+        payload = json.loads(LEARNED_RESIDENCY_PATH.read_text())
+    except (OSError, ValueError):
+        return
+    if payload.get("schema") != "io.ollama-unify.learned-residency.v1":
+        return
+    with LEARNED_RESIDENCY_LOCK:
+        LEARNED_RESIDENCY.clear()
+        for model, record in (payload.get("models") or {}).items():
+            if (isinstance(record, dict) and isinstance(record.get("digest"), str)
+                    and all(type(record.get(key)) is int and record[key] >= 0
+                            for key in ("observed_mib", "extra_mib", "context_length", "parallel"))):
+                LEARNED_RESIDENCY[str(model)] = record
+
+
+def residency_reservation_mib(observed_mib: int) -> int:
+    return math.ceil(observed_mib * RESIDENCY_MARGIN_PERCENT / 100) + RESIDENCY_MARGIN_MIB
+
+
+def learned_lane_mib(model: str, profile: dict | None) -> int | None:
+    """Measured requirement scaled to this context, or None if unknown."""
+    if not LEARN_RESIDENCY or not profile:
+        return None
+    with LEARNED_RESIDENCY_LOCK:
+        record = LEARNED_RESIDENCY.get(model)
+    if (record is None or record["digest"] != profile.get("model_digest")
+            or record["parallel"] != POOL_INSTANCE_PARALLEL):
+        return None
+    # Context growth beyond the measured point is charged at the estimate's
+    # own (conservative) slope; shrinking never goes below the measurement.
+    growth = max(0, int(profile["extra_vram_mib"]) * POOL_INSTANCE_PARALLEL - record["extra_mib"])
+    return residency_reservation_mib(record["observed_mib"] + growth)
+
+
+def record_learned_residency(model: str, profile: dict, observed_mib: int) -> None:
+    extra = int(profile["extra_vram_mib"]) * POOL_INSTANCE_PARALLEL
+    record = {"digest": profile["model_digest"], "context_length": int(profile["context_length"]),
+              "extra_mib": extra, "observed_mib": int(observed_mib),
+              "parallel": POOL_INSTANCE_PARALLEL, "measured_at": time.time()}
+    with LEARNED_RESIDENCY_LOCK:
+        old = LEARNED_RESIDENCY.get(model)
+        if (old is not None and old["digest"] == record["digest"]
+                and old["context_length"] == record["context_length"]):
+            record["observed_mib"] = max(record["observed_mib"], old["observed_mib"])
+        LEARNED_RESIDENCY[model] = record
+        payload = {"schema": "io.ollama-unify.learned-residency.v1", "models": dict(LEARNED_RESIDENCY)}
+        try:
+            LEARNED_RESIDENCY_PATH.parent.mkdir(parents=True, exist_ok=True)
+            temp = LEARNED_RESIDENCY_PATH.with_name(f".{LEARNED_RESIDENCY_PATH.name}.{os.getpid()}.tmp")
+            temp.write_text(json.dumps(payload, separators=(",", ":")) + "\n")
+            os.chmod(temp, 0o600)
+            os.replace(temp, LEARNED_RESIDENCY_PATH)
+        except OSError as exc:
+            LOG.warning("learned residency not persisted: %s", exc)
 
 
 def process_gpu_usage(process: Any) -> dict[str, int]:
@@ -6113,11 +6181,12 @@ class Broker:
                                         timeout=10.0).get("capabilities", [])
         if not isinstance(capabilities, list):
             capabilities = []
-        return (
-            math.ceil(model_mib * POOL_MODEL_OVERHEAD_PERCENT / 100)
-            + POOL_VRAM_RESERVE_MIB + extra_context_mib,
-            {str(capability).lower() for capability in capabilities},
-        )
+        required = (math.ceil(model_mib * POOL_MODEL_OVERHEAD_PERCENT / 100)
+                    + POOL_VRAM_RESERVE_MIB + extra_context_mib)
+        learned = learned_lane_mib(model, profile)
+        if learned is not None:
+            required = min(required, learned)
+        return required, {str(capability).lower() for capability in capabilities}
 
     @staticmethod
     def require_system_one_model(model: str) -> None:
@@ -6696,6 +6765,21 @@ class Broker:
                                                  "model_context_memory_exceeded")
                 require_gpu_health(refresh=True)
                 self._require_safe_gpu_transition(scope, lane_id)
+            elif profile and LEARN_RESIDENCY:
+                try:
+                    used = process_gpu_usage(process).get(scope[0], 0)
+                except CapacityError:
+                    used = 0
+                measured = max(int(used), math.ceil(size_vram / (1024 * 1024)))
+                record_learned_residency(model, profile, measured)
+                fitted = residency_reservation_mib(measured)
+                if fitted < lane.reserved_mib:
+                    with self.cv:
+                        LOG.warning("lane %s %s measured %d MiB; reservation %d -> %d MiB",
+                                    lane_id, model, measured, lane.reserved_mib, fitted)
+                        lane.reserved_mib = fitted
+                        lane.reserved_mib_by_gpu = {scope[0]: fitted}
+                        self.cv.notify_all()
             with self.cv:
                 if check_active is not None:
                     check_active()
@@ -12174,6 +12258,7 @@ def watch_heartbeat(token: str, requested_interval: float) -> int:
 
 def serve() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    load_learned_residency()
     broker = Broker()
     control_path = Path(CONTROL_SOCKET)
     control_path.parent.mkdir(parents=True, exist_ok=True)
