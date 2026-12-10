@@ -1529,6 +1529,14 @@ CONTEXT_FIT_STEP = 4096
 # to a ceiling with OLLAMA_UNIFY_CONTEXT_FIT_MAX; 0 (the default) is none.
 CONTEXT_FIT_MAX = env_int("OLLAMA_UNIFY_CONTEXT_FIT_MAX", 0) or 1 << 30
 CONTEXT_FIT_MAX = max(CONTEXT_FIT_MIN, CONTEXT_FIT_MAX)
+_context_fit_exempt = json.loads(os.environ.get("OLLAMA_UNIFY_CONTEXT_FIT_EXEMPT", "") or "[]")
+if not isinstance(_context_fit_exempt, list) or any(
+    not isinstance(model, str)
+    or not re.fullmatch(r"[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*:[a-zA-Z0-9_.-]+", model)
+    for model in _context_fit_exempt
+):
+    raise ValueError("OLLAMA_UNIFY_CONTEXT_FIT_EXEMPT requires a JSON array of exact tagged models")
+CONTEXT_FIT_EXEMPT = frozenset(_context_fit_exempt)
 CONTEXT_FIT_HEADROOM_MIB = env_int("OLLAMA_UNIFY_CONTEXT_FIT_HEADROOM_MIB", 4096)
 MODEL_CONTEXT_LOCK = threading.RLock()
 CONTEXT_PROFILE_UNSET = object()
@@ -1588,6 +1596,166 @@ POOL_ENABLED = env_bool(
 POOL_MAX_SERVERS = env_int(
     "OLLAMA_UNIFY_POOL_MAX_SERVERS", max(1, len(SELECTED_GPUS) * 2)
 )
+# POOL_MAX_SERVERS decides when an idle lane must be replaced. A new lane that
+# fits free VRAM and finds nothing it may replace still starts, up to this
+# ceiling (bounded by the private port range).
+POOL_HARD_MAX_SERVERS = min(
+    max(32, POOL_MAX_SERVERS + 4),
+    max(POOL_MAX_SERVERS, env_int("OLLAMA_UNIFY_POOL_HARD_MAX_SERVERS", POOL_MAX_SERVERS * 2)),
+)
+# A lane used this recently is between turns, not idle: another model's
+# scale-out never retires it, and a cold model retires it last.
+LANE_REPLACEMENT_GRACE = env_int("OLLAMA_UNIFY_LANE_REPLACEMENT_GRACE_SECONDS", 900)
+LANE_STOP_HISTORY_LIMIT = 64
+RECENT_LANE_STOPS: list[dict[str, Any]] = []
+RECENT_LANE_STOPS_LOCK = threading.Lock()
+
+
+def model_lane_caps_from_env() -> dict[str, int]:
+    """Opt-in per-model lane counts beyond which a model may not retire other lanes."""
+    raw = os.environ.get("OLLAMA_UNIFY_MODEL_MAX_LANES", "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        raise ValueError("OLLAMA_UNIFY_MODEL_MAX_LANES must be a JSON object of model: lanes")
+    if not isinstance(parsed, dict) or not all(
+            isinstance(k, str) and type(v) is int and v > 0 for k, v in parsed.items()):
+        raise ValueError("OLLAMA_UNIFY_MODEL_MAX_LANES must map model names to positive integers")
+    return dict(parsed)
+
+
+MODEL_MAX_LANES = model_lane_caps_from_env()
+
+
+def lane_stop_beneficiary(reason: str) -> str | None:
+    for marker in (" yields to ", " replacement for ", " reclamation for ", " relocation to "):
+        if marker in reason:
+            return reason.split(marker, 1)[1].strip() or None
+    return None
+
+
+def record_lane_stop(lane: Any, reason: str) -> None:
+    now = time.time()
+    clients = sorted(((key, usage) for key, usage in (getattr(lane, "clients", None) or {}).items()),
+                     key=lambda item: -float(item[1].get("last_seen") or 0))
+    entry = {
+        "at": now,
+        "lane_id": lane.lane_id,
+        "model": lane.model or None,
+        "gpu_uuids": list(lane.scope),
+        "reserved_mib": lane.reserved_mib,
+        "idle_seconds": round(max(0.0, now - lane.last_used), 1) if lane.last_used else None,
+        "reason": reason,
+        "beneficiary": lane_stop_beneficiary(reason),
+        "clients": [key for key, _ in clients[:4]],
+    }
+    with RECENT_LANE_STOPS_LOCK:
+        RECENT_LANE_STOPS.append(entry)
+        del RECENT_LANE_STOPS[:-LANE_STOP_HISTORY_LIMIT]
+
+
+def recent_lane_stops() -> list[dict[str, Any]]:
+    with RECENT_LANE_STOPS_LOCK:
+        return [dict(entry) for entry in reversed(RECENT_LANE_STOPS)]
+
+
+def parse_environment_file(path: str) -> dict[str, str]:
+    """KEY=VALUE pairs of a systemd EnvironmentFile (quoted or bare values)."""
+    values: dict[str, str] = {}
+    for raw in Path(path).read_text().splitlines():
+        line = raw.strip()
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if not line or line[0] in "#;" or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip()
+        if not key.replace("_", "").isalnum() or key[0].isdigit():
+            continue
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = re.sub(r'\\(["\\$`])', r"\1", value[1:-1])
+        elif len(value) >= 2 and value[0] == value[-1] == "'":
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def current_systemd_unit() -> str | None:
+    """The system service this process runs in, from its own cgroup; None outside one."""
+    try:
+        cgroup = Path("/proc/self/cgroup").read_text()
+    except OSError:
+        return None
+    for line in cgroup.splitlines():
+        for part in reversed(line.rsplit(":", 1)[-1].split("/")):
+            if part.endswith(".service"):
+                return part if "/user.slice/" not in line else None
+    return None
+
+
+def unit_environment_files() -> list[tuple[str, bool]]:
+    """The broker unit's EnvironmentFile= list in systemd order (path, required)."""
+    override = os.environ.get("OLLAMA_UNIFY_RELOAD_ENV_FILES")
+    if override is not None:
+        return [(item, False) for item in override.split(":") if item]
+    unit = current_systemd_unit()
+    if unit is None:
+        return []
+    try:
+        shown = subprocess.run(["systemctl", "show", unit, "-p", "EnvironmentFiles", "--value"],
+                               capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    files = []
+    for line in shown.stdout.splitlines():
+        found = re.match(r"^(\S+)(?: \(ignore_errors=(yes|no)\))?$", line.strip())
+        if found:
+            files.append((found.group(1), found.group(2) != "yes"))
+    return files
+
+
+def unit_environment_keys() -> set[str]:
+    """Keys the broker unit sets with Environment=, which a file edit cannot unset."""
+    if os.environ.get("OLLAMA_UNIFY_RELOAD_ENV_FILES") is not None:
+        return set()
+    unit = current_systemd_unit()
+    if unit is None:
+        return set()
+    try:
+        shown = subprocess.run(["systemctl", "show", unit, "-p", "Environment", "--value"],
+                               capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    return set(re.findall(r'(?:^|\s)"?([A-Za-z_][A-Za-z0-9_]*)=', shown.stdout))
+
+
+def refresh_unit_environment() -> list[str]:
+    """Re-read the unit's EnvironmentFiles into os.environ before a hot reload.
+
+    systemd reads them only at start, so a SIGHUP re-exec would otherwise keep
+    the start-time values. Files apply in order, the last one winning, as
+    systemd applies them. A key that a file dropped returns to unset, unless the
+    unit sets it with Environment=. Returns the keys that changed."""
+    merged: dict[str, str] = {}
+    for path, required in unit_environment_files():
+        try:
+            merged.update(parse_environment_file(path))
+        except OSError as exc:
+            if required:
+                raise RuntimeError(f"environment file {path} is unreadable: {exc}") from exc
+    previous = set(json.loads(os.environ.get("OLLAMA_UNIFY_RELOAD_ENV_KEYS") or "[]"))
+    changed = [key for key, value in merged.items() if os.environ.get(key) != value]
+    for key in changed:
+        os.environ[key] = merged[key]
+    pinned = unit_environment_keys()
+    for key in previous - set(merged) - set(pinned):
+        if key in os.environ:
+            os.environ.pop(key)
+            changed.append(key)
+    os.environ["OLLAMA_UNIFY_RELOAD_ENV_KEYS"] = json.dumps(sorted(merged))
+    return sorted(changed)
 POOL_MAX_QUEUE = max(1, env_int("OLLAMA_UNIFY_POOL_MAX_QUEUE", 64))
 POOL_RESUME_TTL = max(
     0.1, env_float("OLLAMA_UNIFY_POOL_RESUME_TTL", 30.0)
@@ -1612,6 +1780,54 @@ COMPLETED_RESPONSE_MAX_TOTAL_BYTES = max(
 )
 POOL_PORT_START = env_int("OLLAMA_UNIFY_POOL_PORT_START", BACKEND_PORT + 1)
 POOL_INSTANCE_PARALLEL = max(1, env_int("OLLAMA_UNIFY_POOL_INSTANCE_PARALLEL", 1))
+
+
+def model_slot_policy(name: str) -> dict[str, int]:
+    """Exact tagged model -> 1–64 runner slots, from a JSON object in *name*."""
+    policy = json.loads(os.environ.get(name, "") or "{}")
+    if not isinstance(policy, dict) or any(
+        not re.fullmatch(r"[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*:[a-zA-Z0-9_.-]+", str(model))
+        or type(slots) is not int or not 1 <= slots <= 64
+        for model, slots in policy.items()
+    ):
+        raise ValueError(f"{name} requires exact tagged models and 1–64 slots")
+    return policy
+
+
+# Ollama gives every slot of a runner (OLLAMA_NUM_PARALLEL) its own full
+# context window, so concurrent requests share one warm copy of the weights
+# and each slot costs one more context's KV cache.
+#   MODEL_PARALLEL         pins a model's slots per runner; more runners may start.
+#   SINGLE_RUNNER_PARALLEL pins the slots and keeps the model to one runner.
+#   Otherwise a cold model's runner gets as many slots as the emptiest eligible
+#   GPU holds, up to RUNNER_MAX_PARALLEL; a second runner starts only once every
+#   slot is busy.
+MODEL_PARALLEL = model_slot_policy("OLLAMA_UNIFY_MODEL_PARALLEL")
+SINGLE_RUNNER_PARALLEL = model_slot_policy("OLLAMA_UNIFY_SINGLE_RUNNER_PARALLEL")
+AUTO_RUNNER_PARALLEL = os.environ.get("OLLAMA_UNIFY_AUTO_RUNNER_PARALLEL", "1") != "0"
+RUNNER_MAX_PARALLEL = max(1, min(64, env_int("OLLAMA_UNIFY_RUNNER_MAX_PARALLEL", 8)))
+AUTO_PARALLEL: dict[str, int] = {}
+
+
+def model_instance_parallel(model: str) -> int:
+    """Slots one runner of *model* gets."""
+    if model in SINGLE_RUNNER_PARALLEL:
+        return SINGLE_RUNNER_PARALLEL[model]
+    if model in MODEL_PARALLEL:
+        return MODEL_PARALLEL[model]
+    return AUTO_PARALLEL.get(model, POOL_INSTANCE_PARALLEL)
+
+
+def model_parallel_capacity(model: str) -> int:
+    """Most concurrent requests *model* can be given slots for."""
+    if model in SINGLE_RUNNER_PARALLEL:
+        return SINGLE_RUNNER_PARALLEL[model]
+    if model in MODEL_PARALLEL:
+        return POOL_HARD_MAX_SERVERS * MODEL_PARALLEL[model]
+    # A cold model's slot count is chosen only when its runner starts, so allow
+    # the most it could get.
+    slots = max(POOL_INSTANCE_PARALLEL, RUNNER_MAX_PARALLEL if AUTO_RUNNER_PARALLEL else 1)
+    return POOL_HARD_MAX_SERVERS * slots
 POOL_IDLE_TIMEOUT = env_float("OLLAMA_UNIFY_POOL_IDLE_TIMEOUT", 300.0)
 POOL_READY_TIMEOUT = env_float("OLLAMA_UNIFY_POOL_READY_TIMEOUT", 30.0)
 POOL_LOAD_TIMEOUT = env_float("OLLAMA_UNIFY_POOL_LOAD_TIMEOUT", DRAIN_TIMEOUT)
@@ -2811,7 +3027,13 @@ def foreign_gpu_usage(*, strict: bool = False) -> dict[str, int]:
 def load_learned_residency() -> None:
     try:
         payload = json.loads(LEARNED_RESIDENCY_PATH.read_text())
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as exc:
+        LOG.warning("could not load measured residency from %s: %s", LEARNED_RESIDENCY_PATH, exc)
+        return
+    if not isinstance(payload, dict) or not isinstance(payload.get("models"), dict):
+        LOG.warning("invalid measured residency data in %s", LEARNED_RESIDENCY_PATH)
         return
     if payload.get("schema") != "io.ollama-unify.learned-residency.v1":
         return
@@ -2828,31 +3050,76 @@ def residency_reservation_mib(observed_mib: int) -> int:
     return math.ceil(observed_mib * RESIDENCY_MARGIN_PERCENT / 100) + RESIDENCY_MARGIN_MIB
 
 
+def learned_residency_reference(record: dict, context: int | None = None) -> dict:
+    """Keep the widest measurement available when a fitted lane replaced it."""
+    widest = record.get("widest")
+    if (isinstance(widest, dict) and widest.get("digest") == record.get("digest")
+            and all(type(widest.get(key)) is int and widest[key] >= 0
+                    for key in ("observed_mib", "extra_mib", "context_length", "parallel"))
+            and widest["context_length"] > record.get("context_length", 0)
+            and (context is None or context >= widest["context_length"])):
+        return widest
+    return record
+
+
 def learned_lane_mib(model: str, profile: dict | None) -> int | None:
     """Measured requirement scaled to this context, or None if unknown."""
     if not LEARN_RESIDENCY or not profile:
         return None
     with LEARNED_RESIDENCY_LOCK:
         record = LEARNED_RESIDENCY.get(model)
-    if (record is None or record["digest"] != profile.get("model_digest")
-            or record["parallel"] != POOL_INSTANCE_PARALLEL):
+    if record is None or record["digest"] != profile.get("model_digest"):
+        return None
+    context = int(profile.get("context_length") or 0)
+    record = learned_residency_reference(record, context)
+    slots = model_instance_parallel(model)
+    observations = {int(n): int(o) for n, o in (
+        record.get("observations") or {str(record.get("parallel", 1)): record["observed_mib"]}).items()}
+    if record.get("context_length") == context:
+        if slots in observations:
+            return residency_reservation_mib(observations[slots])
+        if record.get("per_slot_mib") is not None:
+            # Measured at other slot counts: extrapolate on the measured slope.
+            nearest = min(observations, key=lambda n: (abs(n - slots), -n))
+            estimate = observations[nearest] + (slots - nearest) * int(record["per_slot_mib"])
+            return residency_reservation_mib(max(estimate, min(observations.values())))
+    if record.get("parallel", 1) != slots:
         return None
     # Context growth beyond the measured point is charged at the estimate's
     # own (conservative) slope; shrinking never goes below the measurement.
-    growth = max(0, int(profile["extra_vram_mib"]) * POOL_INSTANCE_PARALLEL - record["extra_mib"])
+    growth = max(0, int(profile["extra_vram_mib"]) * slots - record["extra_mib"])
     return residency_reservation_mib(record["observed_mib"] + growth)
 
 
 def record_learned_residency(model: str, profile: dict, observed_mib: int) -> None:
-    extra = int(profile["extra_vram_mib"]) * POOL_INSTANCE_PARALLEL
+    """Remember a lane's measured VRAM, keyed by its slot count.
+
+    Two slot counts measured at one context give the real cost of a slot,
+    which replaces the metadata estimate when sizing runners."""
+    slots = model_instance_parallel(model)
+    extra = int(profile["extra_vram_mib"]) * slots
     record = {"digest": profile["model_digest"], "context_length": int(profile["context_length"]),
               "extra_mib": extra, "observed_mib": int(observed_mib),
-              "parallel": POOL_INSTANCE_PARALLEL, "measured_at": time.time()}
+              "parallel": slots, "measured_at": time.time()}
     with LEARNED_RESIDENCY_LOCK:
         old = LEARNED_RESIDENCY.get(model)
-        if (old is not None and old["digest"] == record["digest"]
-                and old["context_length"] == record["context_length"]):
-            record["observed_mib"] = max(record["observed_mib"], old["observed_mib"])
+        observations: dict[str, int] = {}
+        if old is not None and old["digest"] == record["digest"]:
+            previous = learned_residency_reference(old, record["context_length"])
+            if previous["context_length"] == record["context_length"]:
+                observations = {str(n): int(o) for n, o in (
+                    previous.get("observations") or
+                    {str(previous["parallel"]): previous["observed_mib"]}).items()}
+            widest = learned_residency_reference(old)
+            if widest["context_length"] > record["context_length"]:
+                record["widest"] = {key: value for key, value in widest.items() if key != "widest"}
+        observations[str(slots)] = max(int(observed_mib), observations.get(str(slots), 0))
+        record["observed_mib"] = observations[str(slots)]
+        record["observations"] = observations
+        if len(observations) >= 2:
+            points = sorted((int(n), o) for n, o in observations.items())
+            (low_n, low_o), (high_n, high_o) = points[0], points[-1]
+            record["per_slot_mib"] = max(0, math.ceil((high_o - low_o) / (high_n - low_n)))
         LEARNED_RESIDENCY[model] = record
         payload = {"schema": "io.ollama-unify.learned-residency.v1", "models": dict(LEARNED_RESIDENCY)}
         try:
@@ -3033,6 +3300,7 @@ def discovery_document() -> dict[str, Any]:
             "model_query_parameter": "model",
             "profile_context_is_fixed": not AUTO_MODEL_CONTEXT,
             "operator_profiles_are_memory_floors": AUTO_MODEL_CONTEXT,
+            "capacity_fit_exempt_models": sorted(CONTEXT_FIT_EXEMPT),
         },
         "parallel_pool": {
             "enabled": POOL_ENABLED,
@@ -4373,6 +4641,7 @@ class LeaseCapacityWait(RuntimeError):
 
 class Broker:
     def __init__(self) -> None:
+        AUTO_PARALLEL.clear()  # slot counts belong to this broker's lanes
         self.cv = threading.Condition()
         self.transition = threading.RLock()
         self.instance_id = secrets.token_hex(32)
@@ -4398,6 +4667,7 @@ class Broker:
         self._foreign_usage_cache: dict[str, int] | None = None
         self.waiters: list[QueuedRequest] = []
         self.active_request_records: dict[str, ActiveRequest] = {}
+        self.client_last_admitted: dict[tuple[str, str], float] = {}
         self.logical_in_flight: dict[str, tuple[str, str, int]] = {}
         self.logical_tombstones: dict[str, LogicalRequestTombstone] = {}
         self.retained_request_bytes = 0
@@ -5873,10 +6143,32 @@ class Broker:
         return base if base.in_flight < base.parallel else None
 
     def _earlier_same_model_gpus_locked(self, model: str, waiter_index: int) -> set[str] | None:
-        """Reserve older requests' GPU scopes before admitting a ready lane."""
+        """Reserve the GPU scopes of same-model requests that go first.
+
+        Requests go in fair-share order: foreground before background, then the
+        client holding fewer of this model's slots, then the client served least
+        recently, then queue position. With every client equal this is plain
+        FIFO; one client with many workers can no longer keep every slot while
+        another waits."""
+        current = self.waiters[waiter_index] if 0 <= waiter_index < len(self.waiters) else None
+        held: dict[str, int] = {}
+        for active in self.active_request_records.values():
+            if active.lane.model == model:
+                held[active.client_key] = held.get(active.client_key, 0) + 1
+        served = {client: at for (served_model, client), at in self.client_last_admitted.items()
+                  if served_model == model}
+
+        def rank(item: QueuedRequest, index: int) -> tuple:
+            client = str((item.client or {}).get("key") or "")
+            return (item.workload_class == "background", held.get(client, 0),
+                    served.get(client, 0.0), index)
+
+        mine = rank(current, waiter_index) if current is not None else None
         reserved = set()
-        for earlier in self.waiters[:waiter_index]:
-            if earlier.model != model:
+        for index, earlier in enumerate(self.waiters):
+            if earlier is current or earlier.model != model:
+                continue
+            if mine is not None and rank(earlier, index) > mine:
                 continue
             try:
                 scope = self._capacity_scope_locked(
@@ -6172,7 +6464,7 @@ class Broker:
         profile = resolve_model_context_profile(model, match)
         extra_context_mib = 0
         if profile is not None:
-            extra_context_mib = profile["extra_vram_mib"] * POOL_INSTANCE_PARALLEL
+            extra_context_mib = profile["extra_vram_mib"] * model_instance_parallel(model)
         capabilities = match.get("capabilities")
         if not isinstance(capabilities, list) or not capabilities:
             # Standard Ollama tags may omit capabilities; embedding-only
@@ -6340,7 +6632,41 @@ class Broker:
         self._relocate_displaced_lanes(victims, f"idle lane yields to {model}")
         return True
 
+    def _choose_runner_slots(self, model: str, gpu_uuids: tuple[str, ...] | None) -> int:
+        """Slots for a cold model's runner: as many full contexts as the emptiest GPU holds.
+
+        A slot costs one context's KV cache: the learned per-slot measurement
+        when two slot counts have been measured, else the metadata estimate."""
+        AUTO_PARALLEL[model] = 1
+        with MODEL_CONTEXT_LOCK:
+            required_mib, _ = self._model_profile(model)
+            profile = effective_model_context_profile(model)
+        per_slot = int(profile["extra_vram_mib"]) if profile else 0
+        with LEARNED_RESIDENCY_LOCK:
+            learned = learned_residency_reference(
+                LEARNED_RESIDENCY.get(model) or {}, int(profile["context_length"]) if profile else 0)
+        if (profile and learned.get("per_slot_mib") is not None
+                and learned.get("digest") == profile.get("model_digest")
+                and learned.get("context_length") == int(profile.get("context_length") or 0)):
+            per_slot = int(learned["per_slot_mib"])
+        if per_slot <= 0 or RUNNER_MAX_PARALLEL <= 1:
+            return 1
+        per_slot = math.ceil(per_slot * RESIDENCY_MARGIN_PERCENT / 100)
+        with self.cv:
+            blocked = self._ollama_blocked_gpus_locked()
+        devices = [device for device in self._placement_devices(blocked)
+                   if gpu_uuids is None or device.get("uuid") in gpu_uuids]
+        best = max((int(device.get("free_mib") or 0) for device in devices), default=0)
+        slots = max(1, min(RUNNER_MAX_PARALLEL, 1 + max(0, best - required_mib) // per_slot))
+        AUTO_PARALLEL[model] = slots
+        if slots > 1:
+            LOG.info("runner slots model=%s slots=%d per_slot_mib=%d free_mib=%d",
+                     model, slots, per_slot, best)
+        return slots
+
     def _fit_context_to_capacity(self, model: str, required_mib: int, free_mib: int) -> int | None:
+        if canonical_model_tag(model) in CONTEXT_FIT_EXEMPT:
+            return None
         with MODEL_CONTEXT_LOCK:
             profile = effective_model_context_profile(model)
             resolution = dict(MODEL_CONTEXT_RESOLUTIONS.get(model, {}))
@@ -6349,7 +6675,8 @@ class Broker:
                 or resolution.get("limit_reason") == "lease_capacity_fit"):
             return None
         verified = profile["context_length"]
-        budget = free_mib - required_mib + profile["extra_vram_mib"] * POOL_INSTANCE_PARALLEL
+        slots = model_instance_parallel(model)
+        budget = free_mib - required_mib + profile["extra_vram_mib"] * slots
         if budget <= 0:
             return None
         floor_mib = configured["extra_vram_mib"] if configured else 0
@@ -6360,7 +6687,7 @@ class Broker:
         while low <= high:
             middle = (low + high) // 2
             context = middle * CONTEXT_FIT_STEP
-            if context_fit_extra_mib(info, context, verified, floor_mib) * POOL_INSTANCE_PARALLEL <= budget:
+            if context_fit_extra_mib(info, context, verified, floor_mib) * slots <= budget:
                 fitted = context
                 low = middle + 1
             else:
@@ -6545,6 +6872,13 @@ class Broker:
             port = self._available_port_locked()
             lane_id = f"lane-{self.next_lane_id}"
             self.next_lane_id += 1
+        instance_parallel = (model_instance_parallel(model)
+                             if len(scope) == 1 and not cpu_offload else POOL_INSTANCE_PARALLEL)
+        with self.cv:
+            if model in SINGLE_RUNNER_PARALLEL and any(
+                    lane.kind == "managed" and lane.model == model for lane in self.lanes.values()):
+                raise CapacityError("single-runner model still has a resident process",
+                                    reason_code="lane_capacity_wait")
         env = os.environ.copy()
         if cpu_offload:
             # Pageable CPU model layers only. Presence enables these GGML
@@ -6569,7 +6903,7 @@ class Broker:
             "OLLAMA_VULKAN": "0",
             "OLLAMA_IGPU_ENABLE": "0",
             "OLLAMA_MAX_LOADED_MODELS": "1",
-            "OLLAMA_NUM_PARALLEL": str(POOL_INSTANCE_PARALLEL),
+            "OLLAMA_NUM_PARALLEL": str(instance_parallel),
             "OLLAMA_SCHED_SPREAD": "1" if len(scope) > 1 else "0",
             "OLLAMA_KEEP_ALIVE": "-1",
             # Only the main daemon maintains the shared, read-only model store.
@@ -6630,7 +6964,7 @@ class Broker:
                  lane_id, gpu_uuid, model, process.pid)
         now = time.time()
         lane = Lane(lane_id, "managed", "127.0.0.1", port, scope[0], model,
-                    POOL_INSTANCE_PARALLEL, required_mib, now, now, process,
+                    instance_parallel, required_mib, now, now, process,
                     gpu_uuids=scope,
                     reserved_mib_by_gpu=dict(reserved_mib_by_gpu or {scope[0]: required_mib}),
                     loading=True, context_profile=profile,
@@ -6814,7 +7148,40 @@ class Broker:
         )
         return lane
 
+    def _replacement_candidates_locked(self, model: str, lanes: list[Lane],
+                                       now: float | None = None) -> list[Lane]:
+        """Idle lanes *model* may retire, in the order to retire them.
+
+        A model that already has a lane scales out onto free VRAM or other
+        models' stale surplus lanes only. It never retires a model's last lane or
+        a lane used within LANE_REPLACEMENT_GRACE, and past its opt-in lane cap it
+        retires nothing. A cold model, with no lane, may retire any idle lane so
+        an immediate request is never starved, taking stale surplus lanes first
+        and recently used last lanes last."""
+        now = time.time() if now is None else now
+        counts: dict[str, int] = {}
+        for lane in self.lanes.values():
+            if lane.kind == "managed" and not lane.retiring:
+                counts[lane.model] = counts.get(lane.model, 0) + 1
+
+        def recent(lane: Lane) -> bool:
+            return now - lane.last_used < LANE_REPLACEMENT_GRACE
+
+        def last(lane: Lane) -> bool:
+            return counts.get(lane.model, 0) <= 1
+
+        if counts.get(model, 0):
+            cap = MODEL_MAX_LANES.get(model)
+            if cap and counts[model] >= cap:
+                return []
+            lanes = [lane for lane in lanes
+                     if lane.model == model or not (last(lane) or recent(lane))]
+        return sorted(lanes, key=lambda lane: (recent(lane), last(lane),
+                                               lane.last_used, lane.created_at))
+
     def _stop_lanes(self, lanes: list[Lane], reason: str) -> list[Lane]:
+        for lane in lanes:
+            record_lane_stop(lane, reason)
         # Hold the same transition lock through the final safety check and
         # teardown, so lease acquisition cannot grant a scope in between.
         with self.transition:
@@ -7065,6 +7432,8 @@ class Broker:
         not guess equal shards: every member's entire capacity stays reserved
         until the backend process group has completely exited.
         """
+        if model in SINGLE_RUNNER_PARALLEL:
+            raise PermanentCapacityError("single-runner model requires one GPU", 422, "invalid_gpu_scope")
         wanted = math.ceil(parallel / POOL_INSTANCE_PARALLEL)
         while True:
             with self.cv:
@@ -7226,6 +7595,8 @@ class Broker:
 
     def _reservation_at_context(self, model: str, required_mib: int, context: int) -> int | None:
         """Exact-metadata reservation of an unfitted profile at a shorter context."""
+        if canonical_model_tag(model) in CONTEXT_FIT_EXEMPT:
+            return None
         with MODEL_CONTEXT_LOCK:
             profile = effective_model_context_profile(model)
             resolution = dict(MODEL_CONTEXT_RESOLUTIONS.get(model, {}))
@@ -7242,7 +7613,7 @@ class Broker:
             extra = context_fit_extra_mib(info, context, verified, floor_mib)
         except (PermanentCapacityError, RuntimeError, OSError, ValueError, TypeError):
             return None
-        return required_mib + (extra - profile["extra_vram_mib"]) * POOL_INSTANCE_PARALLEL
+        return required_mib + (extra - profile["extra_vram_mib"]) * model_instance_parallel(model)
 
     def _tetris_make_room(self, model: str, target_need: int, gpu_uuids: tuple[str, ...] | None,
                           check_active: Callable[[], None] | None = None, *,
@@ -7470,7 +7841,7 @@ class Broker:
                 True,
                 1,
             )
-        maximum = POOL_MAX_SERVERS * POOL_INSTANCE_PARALLEL
+        maximum = model_parallel_capacity(model)
         if parallel > maximum:
             raise PermanentCapacityError(
                 f"requested parallel={parallel}, but configured maximum is {maximum}",
@@ -7544,7 +7915,25 @@ class Broker:
                             and lane.context_profile_matches()
                             and not set(lane.scope).intersection(blocked) and not lane.retiring
                             and not lane.loading and lane.can_serve(gpu_uuids, cpu_offload)]
-            desired_servers = math.ceil(parallel / POOL_INSTANCE_PARALLEL)
+            instance_parallel = POOL_INSTANCE_PARALLEL if cpu_offload else model_instance_parallel(model)
+            if (AUTO_RUNNER_PARALLEL and not cpu_offload and model not in SINGLE_RUNNER_PARALLEL
+                    and model not in MODEL_PARALLEL):
+                with self.cv:
+                    auto_cold = not any(lane.kind == "managed" and lane.model == model
+                                        for lane in self.lanes.values())
+                if auto_cold:
+                    chosen = self._choose_runner_slots(model, gpu_uuids)
+                    if chosen != instance_parallel:
+                        instance_parallel = chosen
+                        with MODEL_CONTEXT_LOCK:
+                            profile_data = self._model_profile(model)
+                            expected_profile = effective_model_context_profile(model)
+                            expected_profile = dict(expected_profile) if expected_profile else None
+                        required_mib, capabilities = profile_data
+            if model in SINGLE_RUNNER_PARALLEL and existing:
+                desired_servers = 1
+            else:
+                desired_servers = math.ceil(parallel / instance_parallel)
             if len(existing) < desired_servers:
                 fitted_gpu = None
                 headroom = (triggered_by or {}).get("context_headroom_mib")
@@ -7561,7 +7950,7 @@ class Broker:
                     if device.get("uuid") in SELECTED_GPUS
                     and (gpu_uuids is None or device.get("uuid") in gpu_uuids)
                 ]
-                if (cold and parallel == 1 and selected_devices
+                if (cold and desired_servers == 1 and selected_devices
                         and required_mib > max(int(device.get("total_mib") or 0) for device in selected_devices)):
                     fitted_gpu = self._fit_cold_graph_singleton(model, required_mib, gpu_uuids, headroom)
                     if fitted_gpu is not None:
@@ -7598,6 +7987,18 @@ class Broker:
                     int(device.get("total_mib") or 0)
                     for device in selected_devices
                 ):
+                    if model in SINGLE_RUNNER_PARALLEL:
+                        # A temporary reservation may be all that prevented a fitted placement.
+                        largest = max(int(device.get("total_mib") or 0) for device in selected_devices)
+                        if (cold and desired_servers == 1 and self._fit_context_to_capacity(
+                                model, required_mib, largest - headroom) is not None):
+                            raise CapacityError(
+                                f"model {model!r} is waiting for single-GPU capacity at a fitted context",
+                                reason_code="reclaimable_placement_wait")
+                        raise PermanentCapacityError(
+                            f"model {model!r} reserves {required_mib} MiB for one GPU, "
+                            f"but the largest allowed GPU has {largest} MiB of physical capacity",
+                            422, "model_exceeds_gpu_capacity")
                     capacity = sum(max(0, int(device.get("total_mib") or 0))
                                    for device in selected_devices)
                     if required_mib > capacity or len(selected_devices) < 2:
@@ -7667,6 +8068,12 @@ class Broker:
                          and lane.model not in queued_models),
                         key=lambda lane: (lane.last_used, lane.created_at),
                     )
+                    replaceable = self._replacement_candidates_locked(model, replaceable)
+                    if (len(replaceable) < overflow
+                            and len(managed) + missing <= POOL_HARD_MAX_SERVERS):
+                        # Nothing may be replaced: start past the soft limit when
+                        # free VRAM fits, retiring only lanes the policy allows.
+                        overflow = 0
                     if len(replaceable) < overflow:
                         raise CapacityError(
                             "managed Ollama lane capacity reached; no idle lane can be replaced",
@@ -7786,6 +8193,7 @@ class Broker:
                             ),
                             key=lambda lane: (lane.last_used, lane.created_at),
                         )
+                        replaceable = self._replacement_candidates_locked(model, replaceable)
                         if replaceable:
                             self._require_reclamation_feasible(
                                 gpu_uuids, required_mib, missing, replaceable)
@@ -8898,6 +9306,9 @@ class Broker:
                                                     earlier_waiter_gpus=earlier_gpus)
                     if lane is not None:
                         waiter.phase = "generating"
+                        self.client_last_admitted[(model, str((waiter.client or {}).get("key") or ""))] = time.monotonic()
+                        if len(self.client_last_admitted) > 4096:
+                            self.client_last_admitted.clear()
                         retained_for_admission = waiter.retained_request
                         self.waiters.pop(waiter_index)
                         self._release_waiter_retention_locked(waiter)
@@ -9021,6 +9432,46 @@ class Broker:
                 CAPACITY_IO_DEADLINE.deadline = previous_deadline
             self.transition.release()
 
+    def _reconcile_candidate_locked(self) -> QueuedRequest | None:
+        """The oldest waiter that needs capacity and can be given it now.
+
+        FIFO holds within a model: only a model's oldest waiter is considered.
+        A model whose lanes have a free slot (its waiter is being admitted), that
+        is at its slot maximum, or whose cancelled request is still stopping
+        cannot use the scheduler now, so the next model in line goes instead of
+        every other model queueing behind it."""
+        seen: set[str] = set()
+        blocked = self._ollama_blocked_gpus_locked()
+        for item in self.waiters:
+            if item.warm_admission is not None or item.model in seen:
+                continue
+            seen.add(item.model)
+            if self._model_cancellation_in_progress_locked(item.model):
+                item.phase = "waiting-request-cancellation"
+                item.last_error = "an expired request is stopping its managed lane"
+                item.last_reason_code = "request_cancellation_in_progress"
+                continue
+            try:
+                client_scope = self._client_gpu_constraint_locked(
+                    str((item.client or {}).get("key") or ""), item.gpu_uuids)
+            except PermanentCapacityError:
+                return item  # the reconciler rejects it
+            scope = self._policy_constraint_locked(item.model, client_scope)
+            matching = [lane for lane in self.lanes.values()
+                        if lane.kind == "managed" and lane.model == item.model
+                        and lane.context_profile_matches()
+                        and lane.can_serve(scope, item.cpu_offload)
+                        and not set(lane.scope).intersection(blocked)
+                        and not lane.retiring and not lane.loading]
+            if any(lane.in_flight < lane.parallel for lane in matching):
+                continue
+            if (matching and all(lane.cpu_offload for lane in matching)) or (
+                    sum(lane.parallel for lane in matching) + 1 > model_parallel_capacity(item.model)):
+                item.phase = "queued"
+                continue
+            return item
+        return None
+
     def capacity_reconciler(self) -> None:
         """One scheduler owns managed-lane creation and replacement."""
         while not self.stopping.is_set():
@@ -9033,7 +9484,7 @@ class Broker:
                     continue
                 # Conditional warm requests never authorize capacity creation.
                 # Unbound requests still use the ordinary scheduler unchanged.
-                waiter = next((item for item in self.waiters if item.warm_admission is None), None)
+                waiter = self._reconcile_candidate_locked()
                 if waiter is None:
                     self.cv.wait(0.25)
                     continue
@@ -9102,7 +9553,7 @@ class Broker:
                     self.cv.wait(0.25)
                     continue
                 desired_parallel = sum(lane.parallel for lane in matching) + 1
-                maximum = POOL_MAX_SERVERS * POOL_INSTANCE_PARALLEL
+                maximum = model_parallel_capacity(model)
                 if desired_parallel > maximum:
                     waiter.phase = "queued"
                     self.cv.wait(0.25)
@@ -10271,7 +10722,7 @@ class Broker:
                 and not lane.retiring
             )
             wanted = staying + sum(lane.parallel for lane in moved) + (
-                len(retiring) * POOL_INSTANCE_PARALLEL
+                len(retiring) * model_instance_parallel(model)
             )
             self.cv.notify_all()
         LOG.warning("model GPU policy model=%s allowed=%s moving=%s",
@@ -10608,6 +11059,14 @@ class Broker:
                 "parallel_pool": {
                     "enabled": POOL_ENABLED,
                     "max_managed_servers": POOL_MAX_SERVERS,
+                    "hard_max_managed_servers": POOL_HARD_MAX_SERVERS,
+                    "lane_replacement_grace_seconds": LANE_REPLACEMENT_GRACE,
+                    "model_max_lanes": MODEL_MAX_LANES,
+                    "runner_max_parallel": RUNNER_MAX_PARALLEL if AUTO_RUNNER_PARALLEL else None,
+                    "runner_slots": dict(AUTO_PARALLEL),
+                    "model_parallel": MODEL_PARALLEL,
+                    "single_runner_parallel": SINGLE_RUNNER_PARALLEL,
+                    "recent_lane_stops": recent_lane_stops(),
                     "max_queue": POOL_MAX_QUEUE,
                     "resume_ttl_seconds": POOL_RESUME_TTL,
                     "logical_in_flight": logical_in_flight,
@@ -10867,18 +11326,29 @@ class Broker:
     def hot_reload(self) -> None:
         """Re-execute the installed broker in place, keeping lanes and leases."""
         script = os.path.abspath(sys.argv[0])
+        saved_environment = dict(os.environ)
+        try:
+            changed = refresh_unit_environment()
+        except (RuntimeError, ValueError) as exc:
+            LOG.error("hot reload refused: %s", exc)
+            return
+        if changed:
+            LOG.warning("hot reload applies changed environment: %s", ", ".join(changed))
         try:
             test = subprocess.run([sys.executable, script, "self-test"], capture_output=True,
                                   text=True, timeout=120)
         except (OSError, subprocess.TimeoutExpired) as exc:
             LOG.error("hot reload refused: self-test could not run: %s", exc)
+            os.environ.clear(); os.environ.update(saved_environment)
             return
         if test.returncode != 0:
             LOG.error("hot reload refused: the installed broker failed its self-test: %s",
                       (test.stderr or test.stdout)[-2000:])
+            os.environ.clear(); os.environ.update(saved_environment)
             return
         if not self.transition.acquire(timeout=HOT_RELOAD_LOCK_TIMEOUT):
             LOG.error("hot reload refused: a GPU transition is still running")
+            os.environ.clear(); os.environ.update(saved_environment)
             return
         try:
             with self.cv:
@@ -12127,6 +12597,26 @@ class ControlHandler(socketserver.StreamRequestHandler):
 
 class ThreadingUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
+    # Lease owners hold persistent heartbeat connections; a backlog of 5 lets
+    # a burst of reconnects be refused.
+    request_queue_size = 128
+
+
+CONTROL_PROBE_INTERVAL = env_float("OLLAMA_UNIFY_CONTROL_PROBE_INTERVAL", 30.0)
+
+
+def control_socket_answers(path: str, timeout: float = 5.0) -> bool:
+    """True when the control socket at *path* accepts a connection and answers a ping."""
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(timeout)
+    try:
+        client.connect(path)
+        client.sendall(json.dumps({"action": "ping"}).encode() + b"\n")
+        return bool(client.recv(1))
+    except OSError:
+        return False
+    finally:
+        client.close()
 
 
 def send_control(
@@ -12276,7 +12766,7 @@ def serve() -> int:
         with broker.cv:
             broker.stopping.set()
             broker.cv.notify_all()
-        threading.Thread(target=control.shutdown, daemon=True).start()
+        threading.Thread(target=controls[0].shutdown, daemon=True).start()
         threading.Thread(target=proxy.shutdown, daemon=True).start()
 
     def reload(_signum: int, _frame: Any) -> None:
@@ -12286,6 +12776,38 @@ def serve() -> int:
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGHUP, reload)
     threading.Thread(target=control.serve_forever, daemon=True).start()
+    controls = [control]
+
+    def control_watchdog() -> None:
+        # After a reload or any fault the socket file can exist while nothing
+        # accepts on it, and every lease heartbeat fails. Probe our own socket
+        # and rebind it when two probes in a row fail.
+        failures = 0
+        while not broker.stopping.wait(2.0 if failures else CONTROL_PROBE_INTERVAL):
+            if control_socket_answers(CONTROL_SOCKET):
+                failures = 0
+                continue
+            failures += 1
+            if failures < 2:
+                continue
+            LOG.error("control socket %s does not answer; rebinding it", CONTROL_SOCKET)
+            try:
+                old = controls[0]
+                threading.Thread(target=old.shutdown, daemon=True).start()
+                try:
+                    Path(CONTROL_SOCKET).unlink()
+                except FileNotFoundError:
+                    pass
+                fresh = ThreadingUnixServer(CONTROL_SOCKET, ControlHandler)
+                os.chmod(CONTROL_SOCKET, 0o660)
+                threading.Thread(target=fresh.serve_forever, daemon=True).start()
+                controls[0] = fresh
+                old.server_close()
+                failures = 0
+            except Exception:  # the watchdog must outlive any rebind failure
+                LOG.exception("control socket rebind failed; retrying")
+
+    threading.Thread(target=control_watchdog, name="control-watchdog", daemon=True).start()
     threading.Thread(target=broker.capacity_reconciler, daemon=True).start()
     threading.Thread(target=broker.anonymous_watcher, daemon=True).start()
     threading.Thread(target=broker.lease_reaper, daemon=True).start()
@@ -12300,8 +12822,8 @@ def serve() -> int:
         proxy.serve_forever()
     finally:
         broker.shutdown()
-        control.shutdown()
-        control.server_close()
+        controls[0].shutdown()
+        controls[0].server_close()
         proxy.server_close()
         try:
             control_path.unlink()
@@ -12724,6 +13246,11 @@ def main() -> int:
                 device["selected_for_ollama"] = not selected or device.get("uuid") in selected
             if "enabled" in live_status.get("parallel_pool", {}):
                 document["parallel_pool"]["enabled"] = live_status["parallel_pool"]["enabled"]
+            for key in ("max_managed_servers", "hard_max_managed_servers",
+                        "lane_replacement_grace_seconds", "model_max_lanes", "recent_lane_stops",
+                        "runner_max_parallel", "runner_slots", "model_parallel", "single_runner_parallel"):
+                if key in live_status.get("parallel_pool", {}):
+                    document["parallel_pool"][key] = live_status["parallel_pool"][key]
             document["warnings"] = lease_visibility_warnings(summaries) + gpu_health_warnings(document["gpu_health"])
             if document.get("unregistered_gpu_quarantine"):
                 document["warnings"].append(

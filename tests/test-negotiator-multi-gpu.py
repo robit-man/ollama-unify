@@ -921,7 +921,14 @@ class ReclamationFeasibilityTests(unittest.TestCase):
         ):
             self.assert_preserved()
 
+    def add_surplus_sibling(self):
+        """Give the idle lane's model a second lane, so the idle one is surplus."""
+        sibling = self.add_lane('embedding-sibling', self.idle.model, 8481)
+        sibling.gpu_uuid = 'GPU-large-2'
+        return sibling
+
     def test_feasible_reclamation_still_creates_requested_lane(self):
+        self.add_surplus_sibling()
         self.required = self.busy.reserved_mib = 30000
         self.idle.reserved_mib = 30000
         self.devices[0]['free_mib'] = 21920
@@ -932,8 +939,314 @@ class ReclamationFeasibilityTests(unittest.TestCase):
         self.assertIs(self.broker.lanes[self.busy.lane_id], self.busy)
 
     def test_feasible_lane_limit_replacement_still_creates_requested_lane(self):
-        with mock.patch.object(n, 'POOL_MAX_SERVERS', 2):
+        # Three resident lanes (with the surplus sibling): the limit forces one replacement.
+        with mock.patch.object(n, 'POOL_MAX_SERVERS', 3):
             self.test_feasible_reclamation_still_creates_requested_lane()
+
+    def test_scale_out_keeps_another_models_only_idle_lane(self):
+        # A model with a lane adds parallel lanes only onto free VRAM or other
+        # models' surplus lanes; the embedding's only lane stays resident.
+        self.required = self.busy.reserved_mib = 30000
+        self.idle.reserved_mib = 30000
+        self.devices[0]['free_mib'] = 21920
+        self.assert_preserved(scope=(PAIR[0],))
+
+    def test_scale_out_keeps_another_models_only_lane_at_the_lane_limit(self):
+        with mock.patch.object(n, 'POOL_MAX_SERVERS', 2), \
+                mock.patch.object(n, 'POOL_HARD_MAX_SERVERS', 2):
+            self.test_scale_out_keeps_another_models_only_idle_lane()
+
+    def test_scale_out_keeps_a_surplus_lane_used_within_the_grace(self):
+        self.add_surplus_sibling()
+        self.idle.last_used = n.time.time() - 60
+        self.test_scale_out_keeps_another_models_only_idle_lane()
+
+    def test_scale_out_past_its_lane_cap_retires_nothing(self):
+        self.add_surplus_sibling()
+        with mock.patch.object(n, 'MODEL_MAX_LANES', {p.MODEL: 1}):
+            self.test_scale_out_keeps_another_models_only_idle_lane()
+
+    def test_cold_model_may_retire_another_models_only_lane(self):
+        # A model with no lane must not starve: an immediate request takes the
+        # idle lane, even one used a moment ago.
+        self.broker.lanes.pop(self.busy.lane_id)
+        self.idle.reserved_mib = 30000
+        self.idle.last_used = n.time.time() - 5
+        self.required = 30000
+        self.devices[0]['free_mib'] = 21920
+        result = self.broker.ensure_capacity(p.MODEL, 1, gpu_uuids=(PAIR[0],))
+        self.assertEqual(result['admitted_parallel'], 1)
+        self.assertEqual([item[0] for item in self.stops], [self.idle.lane_id])
+        self.assertEqual(self.spawns, [PAIR[0]])
+
+    def test_cold_model_retires_stale_surplus_lanes_before_a_recent_last_lane(self):
+        self.broker.lanes.pop(self.busy.lane_id)
+        recent = self.add_lane('recent-chat', 'fixture-chat:latest', 30000)
+        recent.last_used = n.time.time() - 5
+        self.add_surplus_sibling()
+        self.idle.reserved_mib = 30000
+        self.required = 30000
+        self.devices[0]['free_mib'] = 21920
+        self.broker.ensure_capacity(p.MODEL, 1, gpu_uuids=(PAIR[0],))
+        self.assertEqual([item[0] for item in self.stops], [self.idle.lane_id])
+        self.assertIs(self.broker.lanes.get(recent.lane_id), recent)
+
+    def test_lane_limit_is_soft_when_free_vram_fits_and_nothing_may_be_replaced(self):
+        with mock.patch.object(n, 'POOL_MAX_SERVERS', 2), \
+                mock.patch.object(n, 'POOL_HARD_MAX_SERVERS', 4):
+            self.required = 30000
+            self.broker.ensure_capacity(p.MODEL, 2, gpu_uuids=('GPU-large-2',))
+        self.assertEqual(self.stops, [])
+        self.assertEqual(self.spawns, ['GPU-large-2', 'GPU-large-2'])
+        self.assertIs(self.broker.lanes.get(self.idle.lane_id), self.idle)
+
+
+class LaneStopHistoryTests(unittest.TestCase):
+    def test_stops_name_victim_beneficiary_and_clients(self):
+        lane = n.Lane('lane-9', 'managed', '127.0.0.1', 1, PAIR[0], 'robit/qwen4:latest',
+                      1, 44904, 0, n.time.time() - 30, mock.Mock())
+        lane.clients = {'client-a': {'last_seen': 2.0}, 'client-b': {'last_seen': 5.0}}
+        n.record_lane_stop(lane, 'idle lane replacement for omnius:latest')
+        latest = n.recent_lane_stops()[0]
+        self.assertEqual(latest['model'], 'robit/qwen4:latest')
+        self.assertEqual(latest['beneficiary'], 'omnius:latest')
+        self.assertEqual(latest['clients'], ['client-b', 'client-a'])
+        self.assertGreaterEqual(latest['idle_seconds'], 29)
+        with mock.patch.object(n, 'gpu_snapshot', return_value=[]):
+            pool = n.Broker().status()['parallel_pool']
+        self.assertEqual(pool['recent_lane_stops'][0]['lane_id'], 'lane-9')
+
+    def test_history_is_bounded(self):
+        lane = n.Lane('lane-x', 'managed', '127.0.0.1', 1, PAIR[0], 'm', 1, 1, 0, 0, mock.Mock())
+        for _ in range(n.LANE_STOP_HISTORY_LIMIT + 5):
+            n.record_lane_stop(lane, 'idle timeout')
+        self.assertEqual(len(n.recent_lane_stops()), n.LANE_STOP_HISTORY_LIMIT)
+        self.assertIsNone(n.recent_lane_stops()[0]['beneficiary'])
+
+
+class RunnerSlotTests(unittest.TestCase):
+    """Concurrent requests share one warm runner: its slots come before more processes."""
+
+    PROFILE = {'model_digest': 'd' * 64, 'context_length': 262144, 'extra_vram_mib': 4000}
+
+    def setUp(self):
+        n.AUTO_PARALLEL.clear()
+        n.LEARNED_RESIDENCY.clear()
+
+    def tearDown(self):
+        n.AUTO_PARALLEL.clear()
+        n.LEARNED_RESIDENCY.clear()
+
+    def choose(self, free_mib, learned=None, gpu_uuids=None):
+        broker = n.Broker.__new__(n.Broker)
+        broker.cv = n.threading.Condition()
+        broker._ollama_blocked_gpus_locked = lambda: set()
+        broker._placement_devices = lambda blocked: [
+            {'uuid': PAIR[0], 'free_mib': free_mib}, {'uuid': PAIR[1], 'free_mib': 1000}]
+        broker._model_profile = lambda model: (
+            9000 + 4000 * (n.model_instance_parallel(model) - 1), ['completion'])
+        if learned:
+            n.LEARNED_RESIDENCY['m:latest'] = learned
+        with mock.patch.object(n, 'effective_model_context_profile', return_value=self.PROFILE), \
+                mock.patch.object(n, 'RESIDENCY_MARGIN_PERCENT', 100):
+            return broker._choose_runner_slots('m:latest', gpu_uuids)
+
+    def test_cold_runner_gets_every_slot_the_emptiest_gpu_holds(self):
+        self.assertEqual(self.choose(9000 + 3 * 4000), 4)
+        self.assertEqual(n.model_instance_parallel('m:latest'), 4)
+
+    def test_slots_are_capped_and_never_below_one(self):
+        with mock.patch.object(n, 'RUNNER_MAX_PARALLEL', 3):
+            self.assertEqual(self.choose(500000), 3)
+        self.assertEqual(self.choose(2000), 1)
+
+    def test_gpu_scope_limits_the_devices_considered(self):
+        self.assertEqual(self.choose(500000, gpu_uuids=(PAIR[1],)), 1)
+
+    def test_measured_slot_cost_replaces_the_metadata_estimate(self):
+        learned = {'digest': 'd' * 64, 'context_length': 262144, 'per_slot_mib': 1000,
+                   'observations': {'1': 9000, '2': 10000}, 'observed_mib': 10000,
+                   'extra_mib': 8000, 'parallel': 2}
+        self.assertEqual(self.choose(9000 + 3000, learned), 4)
+
+    def test_pinned_and_single_runner_counts_win_and_capacity_follows(self):
+        with mock.patch.dict(n.MODEL_PARALLEL, {'m:latest': 3}, clear=True), \
+                mock.patch.dict(n.SINGLE_RUNNER_PARALLEL, {}, clear=True), \
+                mock.patch.object(n, 'POOL_HARD_MAX_SERVERS', 4):
+            self.assertEqual(n.model_instance_parallel('m:latest'), 3)
+            self.assertEqual(n.model_parallel_capacity('m:latest'), 12)
+        with mock.patch.dict(n.SINGLE_RUNNER_PARALLEL, {'m:latest': 2}, clear=True):
+            self.assertEqual(n.model_instance_parallel('m:latest'), 2)
+            self.assertEqual(n.model_parallel_capacity('m:latest'), 2)
+
+    def test_slot_policy_rejects_untagged_models_and_bad_counts(self):
+        for raw in ('{"m": 2}', '{"m:latest": 0}', '{"m:latest": 65}', '[1]', '{"m:latest": true}'):
+            with mock.patch.dict(n.os.environ, {'OLLAMA_UNIFY_TEST_SLOTS': raw}):
+                with self.assertRaises(ValueError, msg=raw):
+                    n.model_slot_policy('OLLAMA_UNIFY_TEST_SLOTS')
+
+    def test_learned_residency_keys_measurements_by_slot_count(self):
+        profile = dict(self.PROFILE, extra_vram_mib=90000)  # an inflated estimate
+        with mock.patch.object(n, 'LEARNED_RESIDENCY_PATH', pathlib.Path('/nonexistent/x/learned.json')), \
+                mock.patch.object(n, 'LEARN_RESIDENCY', True), \
+                mock.patch.object(n, 'RESIDENCY_MARGIN_PERCENT', 100), \
+                mock.patch.object(n, 'RESIDENCY_MARGIN_MIB', 0), \
+                mock.patch.dict(n.MODEL_PARALLEL, {}, clear=True):
+            with mock.patch.dict(n.SINGLE_RUNNER_PARALLEL, {'m:latest': 2}, clear=True):
+                n.record_learned_residency('m:latest', profile, 30500)
+            with mock.patch.dict(n.SINGLE_RUNNER_PARALLEL, {'m:latest': 1}, clear=True):
+                n.record_learned_residency('m:latest', profile, 25900)
+            record = n.LEARNED_RESIDENCY['m:latest']
+            self.assertEqual(record['observations'], {'2': 30500, '1': 25900})
+            self.assertEqual(record['per_slot_mib'], 4600)
+            for slots, expected in ((1, 25900), (2, 30500), (4, 39700)):
+                with mock.patch.dict(n.SINGLE_RUNNER_PARALLEL, {'m:latest': slots}, clear=True):
+                    self.assertEqual(n.learned_lane_mib('m:latest', profile), expected)
+
+    def test_fitted_measurement_preserves_the_full_window_after_reload(self):
+        import tempfile
+
+        model = 'm:latest'
+        wide = dict(self.PROFILE, context_length=1048576, extra_vram_mib=90368)
+        fitted = dict(self.PROFILE, context_length=106496, extra_vram_mib=9408)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(n, 'LEARNED_RESIDENCY_PATH', pathlib.Path(tmp, 'learned.json')), \
+                mock.patch.object(n, 'LEARN_RESIDENCY', True), \
+                mock.patch.dict(n.SINGLE_RUNNER_PARALLEL, {model: 2}):
+            n.record_learned_residency(model, wide, 54494)
+            n.record_learned_residency(model, fitted, 26000)
+            n.LEARNED_RESIDENCY.clear()
+            n.load_learned_residency()
+            self.assertEqual(n.learned_lane_mib(model, fitted), n.residency_reservation_mib(26000))
+            self.assertEqual(n.learned_lane_mib(model, wide), n.residency_reservation_mib(54494))
+            n.record_learned_residency(model, wide, 54000)
+            self.assertEqual(n.learned_lane_mib(model, wide), n.residency_reservation_mib(54494))
+            changed = dict(fitted, model_digest='a' * 64)
+            n.record_learned_residency(model, changed, 27000)
+            self.assertNotIn('widest', n.LEARNED_RESIDENCY[model])
+            self.assertIsNone(n.learned_lane_mib(model, wide))
+
+    def test_unreadable_residency_file_logs_a_warning(self):
+        with mock.patch.object(n.LEARNED_RESIDENCY_PATH.__class__, 'read_text',
+                               side_effect=PermissionError('Permission denied')), \
+                self.assertLogs(n.LOG, 'WARNING') as logged:
+            n.load_learned_residency()
+        self.assertIn('could not load measured residency', logged.output[0])
+
+    def test_pinned_slots_scale_out_across_runners(self):
+        slots = n.json.dumps({p.MODEL: 2})
+        with harness(max_servers=3, tags=[p.MODEL],
+                     extra_env={'OLLAMA_UNIFY_MODEL_PARALLEL': slots}) as case:
+            status, capacity, _ = case.capacity(p.MODEL, parallel=4)
+            self.assertEqual(status, 200, capacity)
+            self.assertEqual(sorted(lane['parallel'] for lane in capacity['lanes']), [2, 2])
+            self.assertEqual(len(starts(case)), 2)
+            pool = case.status()['parallel_pool']
+            self.assertEqual(pool['model_parallel'], {p.MODEL: 2})
+
+
+class SchedulerFairnessTests(unittest.TestCase):
+    """A queued model is never stuck behind another model's busy runner or one busy client."""
+
+    def env(self):
+        return {'OLLAMA_UNIFY_SINGLE_RUNNER_PARALLEL': n.json.dumps({p.MODEL: 1}),
+                'OLLAMA_UNIFY_REQUEST_ACTIVITY_TTL': '30'}
+
+    def test_other_model_is_not_blocked_by_a_busy_single_runner(self):
+        import concurrent.futures, time
+        with harness(max_servers=3, tags=[p.MODEL, p.OTHER_MODEL], extra_env=self.env()) as case:
+            with concurrent.futures.ThreadPoolExecutor(3) as pool:
+                busy = pool.submit(p.chat, case.proxy_port, p.MODEL, 'busy', 4.0, 30)
+                time.sleep(1.5)
+                queued = pool.submit(p.chat, case.proxy_port, p.MODEL, 'queued', 0.1, 30)
+                time.sleep(0.3)
+                started = time.monotonic()
+                other = pool.submit(p.chat, case.proxy_port, p.OTHER_MODEL, 'other', 0.1, 30).result()
+                self.assertEqual(other[0], 200, other[1])
+                self.assertFalse(busy.done(), 'the other model waited for the busy runner')
+                self.assertLess(time.monotonic() - started, 2.5)
+                self.assertEqual(busy.result()[0], 200)
+                queued.result()
+
+    def test_a_second_client_goes_before_one_clients_backlog(self):
+        import concurrent.futures, time
+        order = []
+
+        def send(case, request_id, client, delay):
+            result = p.chat(case.proxy_port, p.MODEL, request_id, delay, 30, client=client,
+                            admission_wait_ms=30000)
+            order.append(request_id)
+            return result[0]
+
+        with harness(max_servers=3, tags=[p.MODEL], extra_env=self.env()) as case:
+            with concurrent.futures.ThreadPoolExecutor(5) as pool:
+                futures = [pool.submit(send, case, 'bulk-1', 'bulk', 1.5)]
+                time.sleep(1.0)
+                for index in (2, 3):
+                    futures.append(pool.submit(send, case, f'bulk-{index}', 'bulk', 0.3))
+                    time.sleep(0.1)
+                futures.append(pool.submit(send, case, 'interactive', 'interactive', 0.1))
+                self.assertEqual([future.result() for future in futures], [200] * 4)
+        self.assertEqual(order[:2], ['bulk-1', 'interactive'])
+
+    def test_background_work_yields_to_foreground_work(self):
+        broker = n.Broker.__new__(n.Broker)
+        broker.active_request_records = {}
+        broker.client_last_admitted = {}
+        broker._capacity_scope_locked = lambda *args: (PAIR[0],)
+
+        def waiter(request_id, workload_class):
+            return n.QueuedRequest(request_id, '', '', p.MODEL, 0.0, 0.0, lambda: True,
+                                   workload_class=workload_class, client={'key': request_id})
+
+        broker.waiters = [waiter('bulk', 'background'), waiter('chat', 'foreground')]
+        self.assertEqual(broker._earlier_same_model_gpus_locked(p.MODEL, 1), set())
+        self.assertEqual(broker._earlier_same_model_gpus_locked(p.MODEL, 0), {PAIR[0]})
+
+
+class ControlSocketTests(unittest.TestCase):
+    def test_a_deaf_control_socket_is_rebound(self):
+        import socket, time
+        with harness(max_servers=1, tags=[p.MODEL],
+                     extra_env={'OLLAMA_UNIFY_CONTROL_PROBE_INTERVAL': '0.5'}) as case:
+            self.assertTrue(n.control_socket_answers(case.socket_path))
+            # Replace the socket file with one nobody accepts on.
+            pathlib.Path(case.socket_path).unlink()
+            deaf = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            deaf.bind(case.socket_path)
+            try:
+                self.assertFalse(n.control_socket_answers(case.socket_path, timeout=0.5))
+                deadline = time.monotonic() + 15
+                while not n.control_socket_answers(case.socket_path, timeout=0.5):
+                    self.assertLess(time.monotonic(), deadline, 'control socket was not rebound')
+                    time.sleep(0.2)
+                self.assertIsInstance(p.control(case.socket_path, {'action': 'status'}), dict)
+            finally:
+                deaf.close()
+
+
+class HotReloadEnvironmentTests(unittest.TestCase):
+    def test_edited_environment_files_apply_and_dropped_keys_unset(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            first, last = pathlib.Path(tmp, 'a.env'), pathlib.Path(tmp, 'b.env')
+            first.write_text('OLLAMA_UNIFY_POOL_MAX_SERVERS="4"\nOLLAMA_UNIFY_X_DROPPED=1\n')
+            last.write_text("OLLAMA_UNIFY_POOL_MAX_SERVERS='6'\n")
+            env = {'OLLAMA_UNIFY_RELOAD_ENV_FILES': f'{first}:{last}',
+                   'OLLAMA_UNIFY_POOL_MAX_SERVERS': '4'}
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(n.refresh_unit_environment(),
+                                 ['OLLAMA_UNIFY_POOL_MAX_SERVERS', 'OLLAMA_UNIFY_X_DROPPED'])
+                self.assertEqual(os.environ['OLLAMA_UNIFY_POOL_MAX_SERVERS'], '6')
+                first.write_text('OLLAMA_UNIFY_POOL_MAX_SERVERS="4"\n')
+                self.assertEqual(n.refresh_unit_environment(), ['OLLAMA_UNIFY_X_DROPPED'])
+                self.assertNotIn('OLLAMA_UNIFY_X_DROPPED', os.environ)
+                self.assertEqual(os.environ['OLLAMA_UNIFY_POOL_MAX_SERVERS'], '6')
+
+    def test_an_unreadable_required_file_refuses_the_reload(self):
+        with mock.patch.object(n, 'unit_environment_files', return_value=[('/nonexistent/env', True)]):
+            with self.assertRaises(RuntimeError):
+                n.refresh_unit_environment()
 
 
 if __name__ == '__main__':

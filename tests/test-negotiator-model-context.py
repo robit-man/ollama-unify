@@ -10,6 +10,7 @@ import os
 import pathlib
 import signal
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -1102,6 +1103,58 @@ class ModelContextIntegrationTests(unittest.TestCase):
             self.assertEqual(code, 422, result)
             self.assertEqual(result['reason_code'], 'model_exceeds_gpu_capacity')
             self.assertFalse([event for event in p.events(case.event_log) if event['kind'] == 'start'])
+
+    def test_full_window_single_runner_waits_for_its_leased_gpu(self):
+        p = self.pool
+        maximum = QWEN4_INFO['qwen4exp.context_length']
+        gpu_uuids = ['GPU-large-2']
+        tag = {'name': p.MODEL, 'model': p.MODEL, 'size': 37307407360,
+               'digest': DIGEST, 'capabilities': ['completion']}
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = pathlib.Path(tmp, 'learned-residency.json')
+            env = {
+                'OLLAMA_UNIFY_CONTEXT_FIT_EXEMPT': json.dumps([p.MODEL]),
+                'OLLAMA_UNIFY_SINGLE_RUNNER_PARALLEL': json.dumps({p.MODEL: 2}),
+                'OLLAMA_UNIFY_LEARN_RESIDENCY': '1',
+                'OLLAMA_UNIFY_LEARNED_RESIDENCY': str(cache),
+            }
+            with p.PoolHarness(HELPER, FIXTURE_BIN, auto_model_context=True,
+                               tags=[tag], model_info=QWEN4_INFO, extra_env=env) as case:
+                code, result, _ = case.capacity(p.MODEL, parallel=2)
+                self.assertEqual((code, result['reason_code']), (422, 'model_exceeds_gpu_capacity'))
+                self.assertFalse([event for event in p.events(case.event_log) if event['kind'] == 'start'])
+
+            cache.write_text(json.dumps({
+                'schema': 'io.ollama-unify.learned-residency.v1',
+                'models': {p.MODEL: {'digest': DIGEST, 'context_length': maximum,
+                                     'extra_mib': 180736, 'observed_mib': 54494, 'parallel': 2}},
+            }))
+            with p.PoolHarness(HELPER, FIXTURE_BIN, auto_model_context=True,
+                               tags=[tag], model_info=QWEN4_INFO, extra_env=env) as case:
+                lease = p.control(case.socket_path, {'action': 'acquire', 'owner': 'placement-test',
+                                                     'gpu_uuids': gpu_uuids, 'requested_mib': 30000,
+                                                     'ttl': 60})['lease']
+                self.assertTrue(p.control(case.socket_path, {'action': 'ready', 'token': lease['token']})['ok'])
+                code, result, _ = case.capacity(p.MODEL, parallel=2, gpu_uuids=gpu_uuids)
+                self.assertEqual(code, 503, result)
+                self.assertEqual(result['reason_code'], 'lane_capacity_wait')
+                self.assertFalse([event for event in p.events(case.event_log) if event['kind'] == 'start'])
+
+                self.assertTrue(p.control(case.socket_path, {'action': 'release', 'token': lease['token']})['ok'])
+                code, result, _ = case.capacity(p.MODEL, parallel=2, gpu_uuids=gpu_uuids)
+                self.assertEqual(code, 200, result)
+                lane, = result['lanes']
+                self.assertEqual(lane['resolved_context_length'], maximum)
+                self.assertEqual(lane['parallel'], 2)
+                self.assertEqual(lane['gpu_uuids'], gpu_uuids)
+
+    def test_repacking_cannot_offer_a_shorter_window_for_an_exempt_model(self):
+        p = self.pool
+        with mock.patch.object(n, 'CONTEXT_FIT_EXEMPT', {p.MODEL}), \
+                mock.patch.object(n, 'effective_model_context_profile') as read_profile:
+            broker = n.Broker.__new__(n.Broker)
+            self.assertIsNone(broker._reservation_at_context(p.MODEL, 61992, 32768))
+            read_profile.assert_not_called()
 
     def test_cold_inkling_retains_request_until_an_eligible_gpu_fits(self):
         p = self.pool

@@ -514,6 +514,10 @@ class PoolHarness:
             "OLLAMA_UNIFY_AUTO_MODEL_CONTEXT": "1" if self.auto_model_context else "0",
             "OLLAMA_UNIFY_POOL_ENABLED": "1",
             "OLLAMA_UNIFY_POOL_MAX_SERVERS": str(self.max_servers),
+            # Integration cases treat max_servers as a hard process limit.
+            "OLLAMA_UNIFY_POOL_HARD_MAX_SERVERS": str(self.max_servers),
+            # One slot per runner unless a case asks for automatic slot sizing.
+            "OLLAMA_UNIFY_AUTO_RUNNER_PARALLEL": "0",
             "OLLAMA_UNIFY_POOL_MAX_QUEUE": str(self.max_queue),
             "OLLAMA_UNIFY_POOL_RESUME_TTL": str(self.resume_ttl),
             "OLLAMA_UNIFY_COMPLETED_RESPONSE_TTL": str(self.completed_ttl),
@@ -722,6 +726,8 @@ def test_existing_pool_contract(helper, fixture_bin):
             "OLLAMA_UNIFY_POOL_ENABLED": "1",
             "OLLAMA_UNIFY_AUTO_MODEL_CONTEXT": "0",
             "OLLAMA_UNIFY_POOL_MAX_SERVERS": "3",
+            "OLLAMA_UNIFY_POOL_HARD_MAX_SERVERS": "3",
+            "OLLAMA_UNIFY_AUTO_RUNNER_PARALLEL": "0",
             "OLLAMA_UNIFY_POOL_PORT_START": str(pool_port),
             "OLLAMA_UNIFY_POOL_INSTANCE_PARALLEL": "1",
             "OLLAMA_UNIFY_POOL_IDLE_TIMEOUT": "30",
