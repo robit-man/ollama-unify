@@ -37,3 +37,9 @@ The broker supports a per-model host prompt cache ceiling for newly started mana
 At 11:44 PM, a broker reload adopted the original Qwen4 process with both full-context slots. The measured allocation was 54,558 MiB, and the new reservation was 59,334 MiB. With the previously conflicting leases, the total comes to 79,634 MiB against an 81,143 MiB ceiling. The first Freehand call after reload completed in 26.7 seconds and evaluated 89 new prompt tokens. An isolated CPU run of the installed Ollama binary confirmed that a newly started llama-server used the configured 24,576 MiB host cache ceiling.
 
 The adopted runner still had its original 8,192 MiB cache. At 11:49:59 PM, it evicted Freehand's 355,868-token saved entry while both inference slots were busy. Freehand's pending call had already spent about 3½ minutes waiting for a slot when it began rebuilding its full 356,053-token prompt. Freehand reached its own five-minute read timeout, and the broker kept the original upstream prefill running on the same process. The prefill took 258.7 seconds. At 11:55:57 PM, the retry completed on that runner after evaluating four new prompt tokens.
+
+## Live cache rollout on December 11
+
+At 12:08 AM PST, the original runner's cache evicted Freehand's saved prompt again. An explicit unload through the broker put lane 242 into retirement at 12:10 AM and let its in-flight request finish. Freehand received the response at 12:13:26 AM. The old process exited normally, and lane 247 became ready at 12:13:40 AM with two 1,048,576-token slots. Its Ollama startup log confirmed a 24,576 MiB prompt cache. Broker status recorded zero forced runner stops.
+
+Freehand's local settings and the saved session now allow 900 seconds without response data at the next start or resume. The already running client loaded its earlier 300-second setting at startup.
