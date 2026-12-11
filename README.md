@@ -342,6 +342,34 @@ does not create VRAM or override a fixed owner's hardware requirements.
 Multi-GPU groups remain exclusive throughout peer traffic; another service
 cannot trigger model load/unload on one member while that group is active.
 
+### Sharing a GPU with vLLM
+
+Freehand and other Ollama clients can use the broker's Ollama API with automatic
+GPU placement. vLLM serves its own OpenAI-compatible API and participates in
+the same GPU accounting as an external lease owner. Give it a positive
+single-GPU budget so the broker can place Ollama in the remaining capacity.
+Set vLLM's instance memory limit to fit that reservation, including its
+startup and runtime allocations. See the [vLLM serving options](https://docs.vllm.ai/en/stable/cli/serve/).
+
+This example uses an 80 GiB card and limits vLLM to 40% of the device budget.
+Supply a GPU UUID from discovery and a model that fits the example budget.
+
+```bash
+docker gpu discover
+docker gpu run --owner vllm-dev --gpu "$GPU_UUID" --vram-mib 34816 \
+  --justification 'Serve an OpenAI-compatible model alongside Ollama' \
+  --ready-command 'curl -fsS http://127.0.0.1:8000/health' \
+  -- vllm serve "$MODEL" --host 127.0.0.1 --port 8000 \
+     --gpu-memory-utilization 0.40
+```
+
+The wrapper gives vLLM the leased UUID and registers its worker after readiness.
+Use `--placement flexible` with the drain and resume hooks above when vLLM
+can reopen on a different GPU after its active requests finish. Independent
+supervisors use `prepare` before growing or waking an allocation. Point vLLM
+clients at its listener, for example `http://127.0.0.1:8000/v1`. See the
+[vLLM API endpoints](https://docs.vllm.ai/en/stable/serving/openai_compatible_server/).
+
 ### Opt-in lower-priority cache evacuation
 
 An operator can declare broker-owned **idle singleton caches** movable and give
