@@ -125,6 +125,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 self.send_json({"error": "fixture parallel request barrier expired"}, 503)
                 return
+        if payload.get("mock_completion_gate") is True:
+            release_file = os.environ["MOCK_OLLAMA_EVENT_LOG"] + ".release"
+            deadline = time.monotonic() + 8
+            while not os.path.exists(release_file):
+                if time.monotonic() >= deadline:
+                    self.send_json({"error": "fixture completion gate expired"}, 503)
+                    return
+                time.sleep(0.01)
         if self.path == "/api/generate" and model.startswith("fixture-embed:"):
             self.send_json({"error": f"{model!r} does not support generate"}, 400)
             return

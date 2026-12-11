@@ -228,6 +228,7 @@ def chat(
     mock_backend_reset=False,
     mock_partial_stall=False,
     mock_barrier_requests=None,
+    mock_completion_gate=False,
     gpu_uuids=None,
     client=None,
 ):
@@ -255,6 +256,8 @@ def chat(
         payload["mock_body_size"] = mock_body_size
     if mock_barrier_requests is not None:
         payload["mock_barrier_requests"] = mock_barrier_requests
+    if mock_completion_gate:
+        payload["mock_completion_gate"] = True
     if mock_backend_reset:
         payload["mock_backend_reset"] = True
     if mock_partial_stall:
@@ -2689,7 +2692,7 @@ def test_cancelled_shared_lane_blocks_fresh_admission(helper, fixture_bin):
         fixture_bin,
         max_servers=2,
         instance_parallel=2,
-        request_activity_ttl=2.0,
+        request_activity_ttl=8.0,
         request_detached_ttl=0.12,
         request_cancel_grace=0.1,
     ) as harness:
@@ -2701,8 +2704,7 @@ def test_cancelled_shared_lane_blocks_fresh_admission(helper, fixture_bin):
                 harness.proxy_port,
                 MODEL,
                 "shared-legitimate",
-                0.8,
-                8,
+                mock_completion_gate=True,
             )
             wait_until(
                 lambda: any(
@@ -2776,6 +2778,8 @@ def test_cancelled_shared_lane_blocks_fresh_admission(helper, fixture_bin):
                 for event in events(harness.event_log)
             )
             assert starts - stops == 1
+            with open(harness.event_log + ".release", "x"):
+                pass
             legitimate_result = legitimate.result(timeout=8)
             assert legitimate_result[0] == 200, legitimate_result
             follower_result = follower.result(timeout=8)
