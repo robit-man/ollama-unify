@@ -2404,6 +2404,7 @@ def openai_chat_to_native(payload: dict) -> tuple[dict, dict]:
         "model": payload.get("model"),
         "stream": native_payload["stream"],
         "include_usage": bool(isinstance(stream_options, dict) and stream_options.get("include_usage")),
+        "return_progress": native_payload["stream"] and payload.get("return_progress") is True,
     }
     return native_payload, meta
 
@@ -2415,6 +2416,7 @@ class OpenAIChatBridge:
         self.model = str(meta.get("model") or "")
         self.stream = bool(meta.get("stream"))
         self.include_usage = bool(meta.get("include_usage"))
+        self.return_progress = bool(meta.get("return_progress"))
         self.id = "chatcmpl-" + secrets.token_hex(12)
         self.created = int(time.time())
         self.role_sent = False
@@ -2498,6 +2500,10 @@ class OpenAIChatBridge:
         if native.get("error") is not None:
             self.finished = True
             return self._event(self.error_body(500, line)) + b"data: [DONE]\n\n"
+        progress = native.get("prompt_progress")
+        if self.return_progress and isinstance(progress, dict):
+            return self._event({"id": self.id, "object": "chat.completion.chunk", "created": self.created,
+                                "model": self.model, "choices": [], "prompt_progress": progress})
         message = native.get("message") if isinstance(native.get("message"), dict) else {}
         delta: dict[str, Any] = {}
         if not self.role_sent:

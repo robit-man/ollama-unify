@@ -836,7 +836,7 @@ class OpenAIChatBridgeTests(unittest.TestCase):
                 {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'data'},
             ],
         })
-        self.assertEqual(meta, {'model': 'm', 'stream': True, 'include_usage': True})
+        self.assertEqual(meta, {'model': 'm', 'stream': True, 'include_usage': True, 'return_progress': False})
         self.assertEqual(native['options'], {'temperature': 0.2, 'seed': 4, 'num_predict': 9, 'stop': ['END']})
         self.assertNotIn('keep_alive', native)
         self.assertEqual(native['format'], 'json')
@@ -875,6 +875,20 @@ class OpenAIChatBridgeTests(unittest.TestCase):
                          {'name': 'f', 'arguments': '{"a":1}'})
         self.assertEqual(chunks[-1]['choices'][0]['finish_reason'], 'tool_calls')
         self.assertEqual(bridge.stream_end(), b'')
+
+    def test_prefill_progress_is_forwarded_before_chat_deltas(self):
+        native, meta = n.openai_chat_to_native({
+            'model': 'm', 'stream': True, 'messages': [], 'return_progress': True,
+        })
+        self.assertIs(native['return_progress'], True)
+        bridge = n.OpenAIChatBridge(meta)
+        progress = {'total': 300, 'cache': 100, 'processed': 120, 'time_ms': 42}
+        frame = bridge.stream_events(json.dumps({'prompt_progress': progress}).encode())
+        event = json.loads(frame.decode().removeprefix('data: ').strip())
+        self.assertEqual(event['prompt_progress'], progress)
+        self.assertEqual(event['choices'], [])
+        self.assertFalse(bridge.role_sent)
+        self.assertFalse(bridge.finished)
 
     def test_backend_errors_are_rendered_in_openai_shape(self):
         bridge = n.OpenAIChatBridge({'model': 'm'})
