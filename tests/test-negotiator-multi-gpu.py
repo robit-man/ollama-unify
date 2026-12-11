@@ -97,6 +97,16 @@ class EmbeddingAdmissionDefaultsTests(unittest.TestCase):
 
 
 class MultiGpuIntegrationTests(unittest.TestCase):
+    def test_host_prompt_cache_budget_reaches_only_the_configured_model(self):
+        extra_env = {
+            'OLLAMA_UNIFY_PROMPT_CACHE_RAM_MIB_BY_MODEL': f'{{"{p.MODEL}":24576}}',
+            'LLAMA_ARG_CACHE_RAM': '8192',
+        }
+        with harness(runner_vram_by_gpu={}, extra_env=extra_env) as case:
+            self.assertEqual(case.capacity(p.MODEL)[0], 200)
+            self.assertEqual(case.capacity(p.OTHER_MODEL)[0], 200)
+            self.assertEqual([event['prompt_cache_ram_mib'] for event in starts(case)], ['24576', '8192'])
+
     def test_unlabelled_embedding_family_preserves_idle_group_and_cleans_up(self):
         embedding = {'name': p.EMBED_MODEL, 'model': p.EMBED_MODEL,
                      'size': 256 * 1024**2, 'capabilities': ['embedding']}
@@ -1132,6 +1142,33 @@ class RunnerSlotTests(unittest.TestCase):
                 self.assertLogs(n.LOG, 'WARNING') as logged:
             n.load_learned_residency()
         self.assertIn('could not load measured residency', logged.output[0])
+
+    def test_per_model_margin_reprices_only_the_attested_resident_lane(self):
+        model = 'm:latest'
+        gpu = PAIR[0]
+        profile = dict(self.PROFILE, context_length=1048576, extra_vram_mib=90368)
+        n.LEARNED_RESIDENCY[model] = {
+            'digest': profile['model_digest'], 'context_length': 1048576,
+            'extra_mib': 180736, 'observed_mib': 54494, 'parallel': 2,
+        }
+        lane = n.Lane('lane-7', 'managed', '127.0.0.1', 1, gpu, model, 2, 61992, 0, 0, mock.Mock(),
+                      context_profile=profile, reserved_mib_by_gpu={gpu: 61992})
+        broker = n.Broker.__new__(n.Broker)
+        with mock.patch.object(n, 'BACKEND_TYPE', 'cuda'), \
+                mock.patch.object(n, 'LEARN_RESIDENCY', True), \
+                mock.patch.object(n, 'MODEL_RESIDENCY_MARGIN_PERCENT', {model: 105}), \
+                mock.patch.object(n, 'RESIDENCY_MARGIN_PERCENT', 110), \
+                mock.patch.object(n, 'RESIDENCY_MARGIN_MIB', 2048), \
+                mock.patch.dict(n.SINGLE_RUNNER_PARALLEL, {model: 2}), \
+                mock.patch.object(n, 'process_gpu_usage', side_effect=[{PAIR[1]: 54558}, {gpu: 54558}]):
+            self.assertEqual(n.residency_reservation_mib(54494, 'other:latest'), 61992)
+            self.assertEqual(n.learned_lane_mib(model, profile), 59267)
+            broker._refresh_adopted_reservation(lane)
+            self.assertEqual(lane.reserved_mib, 61992)
+            broker._refresh_adopted_reservation(lane)
+            self.assertEqual(lane.reserved_mib, 59334)
+            self.assertEqual(lane.reserved_mib_by_gpu, {gpu: 59334})
+            self.assertLessEqual(lane.reserved_mib + 8500 + 6200 + 5600, 81143)
 
     def test_pinned_slots_scale_out_across_runners(self):
         slots = n.json.dumps({p.MODEL: 2})

@@ -19,3 +19,21 @@ After the broker reload at 10:17 PM PST, a live OpenAI streaming probe reset its
 The backend deadline also caused churn during a healthy cold prefill. Under contention, one try reached 262,926 of 333,459 prompt tokens at about 970 tokens per second before Freehand timed out. A full prefill at that rate takes about 344 seconds. A later try reached the broker's 300-second inactivity deadline while Ollama was still evaluating the prompt, and the watchdog stopped lane 237. This host uses `OLLAMA_UNIFY_REQUEST_ACTIVITY_TTL=0` so the backend transport can finish a slow prefill and keep the prompt cache. Logical request replay expiry, backend transport failures and incomplete HTTP responses still follow their existing cleanup paths.
 
 Freehand subsequently reused its cached prefix on lane 238. The runner evaluated only 125 new tokens for a 333,793-token prompt. After the 10:29 PM PST reload, broker status confirmed both the activity deadline and the ordinary managed drain deadline were disabled. A live stream reset then left lane 238 ready with zero forced stops, and the next chat returned HTTP 200 on that same runner.
+
+## One-hour follow-up
+
+From 10:34 to 11:34 PM PST, Freehand completed 25 model calls and retried once after its own 300-second timeout. The broker handled 34 downstream disconnects with zero cancellation-triggered runner stops. A monitor restart left a brief sampling gap. The request trace and broker journal cover that interval.
+
+At 11:07 and 11:09 PM, fixed GPU lease acquisitions reclaimed warm Qwen4 runners while Freehand was idle. The replacement processed a 347,516-token cold prompt in 535.8 seconds. The broker drained the original response after Freehand's timeout, and Freehand's retry evaluated just four new prompt tokens on that same runner.
+
+Qwen4's two-slot, full-context runner reserved 61,992 MiB under the default measured margin. The 8,500, 6,200 and 5,600 MiB external commitments put the total above GPU 2's 81,143 MiB usable ceiling. The host now sets Qwen4's measured percentage to 105, plus the existing 2,048 MiB margin. The broker uses observed process-group VRAM and the learned measurement to apply the new reservation during hot reload. The lower reservation still covers the measured runner and the previously conflicting commitments.
+
+## Prompt cache eviction on a warm runner
+
+Lane 242 loaded and became ready in 13.4 seconds. It stayed resident while Freehand and another client shared the two slots. At 11:27:25 PM, Ollama's 8,192 MiB host prompt cache evicted Freehand's 5,253 MiB saved entry to make room for another prompt. The next Freehand request evaluated all 350,378 tokens in 384.5 seconds on the same runner. After that rebuild, a retry evaluated four tokens and the following turn evaluated 2,504 of 352,994 tokens. A loaded model and its evictable prompt state have separate lifecycles.
+
+The broker supports a per-model host prompt cache ceiling for newly started managed GPU runners. A 24,576 MiB ceiling for Qwen4 provides room for the observed shared working set. The current runner keeps its startup ceiling until normal replacement, so applying this setting does not discard its live cache.
+
+At 11:44 PM, a broker reload adopted the original Qwen4 process with both full-context slots. The measured allocation was 54,558 MiB, and the new reservation was 59,334 MiB. With the previously conflicting leases, the total comes to 79,634 MiB against an 81,143 MiB ceiling. The first Freehand call after reload completed in 26.7 seconds and evaluated 89 new prompt tokens. An isolated CPU run of the installed Ollama binary confirmed that a newly started llama-server used the configured 24,576 MiB host cache ceiling.
+
+The adopted runner still had its original 8,192 MiB cache. At 11:49:59 PM, it evicted Freehand's 355,868-token saved entry while both inference slots were busy. Freehand's pending call had already spent about 3½ minutes waiting for a slot when it began rebuilding its full 356,053-token prompt. Freehand reached its own five-minute read timeout, and the broker kept the original upstream prefill running on the same process. The prefill took 258.7 seconds. At 11:55:57 PM, the retry completed on that runner after evaluating four new prompt tokens.

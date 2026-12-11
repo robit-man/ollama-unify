@@ -1571,6 +1571,25 @@ LEARNED_RESIDENCY_PATH = Path(os.environ.get(
 LEARN_RESIDENCY = env_bool("OLLAMA_UNIFY_LEARN_RESIDENCY", True)
 RESIDENCY_MARGIN_PERCENT = max(100, env_int("OLLAMA_UNIFY_RESIDENCY_MARGIN_PERCENT", 110))
 RESIDENCY_MARGIN_MIB = max(0, env_int("OLLAMA_UNIFY_RESIDENCY_MARGIN_MIB", 2048))
+
+
+def model_integer_policy(name: str, minimum: int, maximum: int = 2**31 - 1) -> dict[str, int]:
+    policy = json.loads(os.environ.get(name, "") or "{}")
+    if not isinstance(policy, dict) or any(
+        not re.fullmatch(r"[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*:[a-zA-Z0-9_.-]+", model)
+        or type(value) is not int or not minimum <= value <= maximum
+        for model, value in policy.items()
+    ):
+        raise ValueError(f"{name} requires exact tagged models and integers from {minimum} to {maximum}")
+    return policy
+
+
+MODEL_RESIDENCY_MARGIN_PERCENT = model_integer_policy(
+    "OLLAMA_UNIFY_RESIDENCY_MARGIN_PERCENT_BY_MODEL", 100
+)
+MODEL_PROMPT_CACHE_RAM_MIB = model_integer_policy(
+    "OLLAMA_UNIFY_PROMPT_CACHE_RAM_MIB_BY_MODEL", 1
+)
 LEARNED_RESIDENCY_LOCK = threading.Lock()
 LEARNED_RESIDENCY: dict[str, dict[str, Any]] = {}
 MODEL_POLICY_PATH = Path(os.environ.get(
@@ -3043,8 +3062,12 @@ def load_learned_residency() -> None:
                 LEARNED_RESIDENCY[str(model)] = record
 
 
-def residency_reservation_mib(observed_mib: int) -> int:
-    return math.ceil(observed_mib * RESIDENCY_MARGIN_PERCENT / 100) + RESIDENCY_MARGIN_MIB
+def residency_margin_percent(model: str) -> int:
+    return MODEL_RESIDENCY_MARGIN_PERCENT.get(model, RESIDENCY_MARGIN_PERCENT)
+
+
+def residency_reservation_mib(observed_mib: int, model: str = "") -> int:
+    return math.ceil(observed_mib * residency_margin_percent(model) / 100) + RESIDENCY_MARGIN_MIB
 
 
 def learned_residency_reference(record: dict, context: int | None = None) -> dict:
@@ -3074,18 +3097,18 @@ def learned_lane_mib(model: str, profile: dict | None) -> int | None:
         record.get("observations") or {str(record.get("parallel", 1)): record["observed_mib"]}).items()}
     if record.get("context_length") == context:
         if slots in observations:
-            return residency_reservation_mib(observations[slots])
+            return residency_reservation_mib(observations[slots], model)
         if record.get("per_slot_mib") is not None:
             # Measured at other slot counts: extrapolate on the measured slope.
             nearest = min(observations, key=lambda n: (abs(n - slots), -n))
             estimate = observations[nearest] + (slots - nearest) * int(record["per_slot_mib"])
-            return residency_reservation_mib(max(estimate, min(observations.values())))
+            return residency_reservation_mib(max(estimate, min(observations.values())), model)
     if record.get("parallel", 1) != slots:
         return None
     # Context growth beyond the measured point is charged at the estimate's
     # own (conservative) slope; shrinking never goes below the measurement.
     growth = max(0, int(profile["extra_vram_mib"]) * slots - record["extra_mib"])
-    return residency_reservation_mib(record["observed_mib"] + growth)
+    return residency_reservation_mib(record["observed_mib"] + growth, model)
 
 
 def record_learned_residency(model: str, profile: dict, observed_mib: int) -> None:
@@ -6656,7 +6679,7 @@ class Broker:
             per_slot = int(learned["per_slot_mib"])
         if per_slot <= 0 or RUNNER_MAX_PARALLEL <= 1:
             return 1
-        per_slot = math.ceil(per_slot * RESIDENCY_MARGIN_PERCENT / 100)
+        per_slot = math.ceil(per_slot * residency_margin_percent(model) / 100)
         with self.cv:
             blocked = self._ollama_blocked_gpus_locked()
         devices = [device for device in self._placement_devices(blocked)
@@ -6926,6 +6949,8 @@ class Broker:
                                 "model_context_identity_changed")
         profile = dict(profile) if profile else None
         decision = "decision" in capabilities
+        if model in MODEL_PROMPT_CACHE_RAM_MIB and not decision and not cpu_offload:
+            env["LLAMA_ARG_CACHE_RAM"] = str(MODEL_PROMPT_CACHE_RAM_MIB[model])
         if (request_path == SYSTEM_ONE_PATH or decision) and (not decision or not profile or cpu_offload):
             raise PermanentCapacityError("native decisions require a verified context and full GPU residency",
                                          422, "system_one_model_unsupported")
@@ -7111,7 +7136,7 @@ class Broker:
                     used = 0
                 measured = max(int(used), math.ceil(size_vram / (1024 * 1024)))
                 record_learned_residency(model, profile, measured)
-                fitted = residency_reservation_mib(measured)
+                fitted = residency_reservation_mib(measured, model)
                 if fitted < lane.reserved_mib:
                     with self.cv:
                         LOG.warning("lane %s %s measured %d MiB; reservation %d -> %d MiB",
@@ -11222,6 +11247,30 @@ class Broker:
         os.replace(temp_path, LANE_HANDOFF_PATH)
         return len(records)
 
+    def _refresh_adopted_reservation(self, lane: Lane) -> None:
+        """Apply an opt-in measured margin to an attested resident singleton."""
+        if (BACKEND_TYPE != "cuda" or lane.model not in MODEL_RESIDENCY_MARGIN_PERCENT
+                or len(lane.scope) != 1 or getattr(lane, "cpu_offload", False) or lane.decision
+                or lane.parallel != model_instance_parallel(lane.model)):
+            return
+        learned = learned_lane_mib(lane.model, lane.context_profile)
+        if learned is None:
+            return
+        try:
+            observed = process_gpu_usage(lane.process)
+        except CapacityError:
+            return
+        gpu, = lane.scope
+        if set(observed) != {gpu} or observed[gpu] <= 0:
+            return
+        required = max(learned, residency_reservation_mib(observed[gpu], lane.model))
+        if required < lane.reserved_mib:
+            LOG.info("adopted lane %s %s observed %d MiB; reservation %d -> %d MiB",
+                     lane.lane_id, lane.model, observed[gpu], lane.reserved_mib, required)
+            lane.reserved_mib = required
+            lane.reserved_mib_by_gpu = {gpu: required}
+            lane.observed_vram_mib_by_gpu = observed
+
     def adopt_lane_handoff(self) -> list[str]:
         """Re-adopt lanes after a same-PID hot reload; consume the handoff once.
 
@@ -11299,6 +11348,8 @@ class Broker:
             if not healthy or not lane.context_profile_matches():
                 lane.retiring = True
                 retire.append(lane)
+            else:
+                self._refresh_adopted_reservation(lane)
             adopted.append(lane)
         with self.cv:
             for lane in adopted:

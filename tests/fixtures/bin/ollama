@@ -274,6 +274,7 @@ signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
 emit("start", host=f"{host}:{port}", gpu=gpu, ppid=os.getppid(),
      context_length=context_length,
+     prompt_cache_ram_mib=os.environ.get("LLAMA_ARG_CACHE_RAM"),
      vulkan=os.environ.get("OLLAMA_VULKAN"),
      vulkan_devices=os.environ.get("GGML_VK_VISIBLE_DEVICES"),
      sched_spread=os.environ.get("OLLAMA_SCHED_SPREAD"),
