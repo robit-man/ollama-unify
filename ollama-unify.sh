@@ -988,10 +988,10 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
-def env_float(name: str, default: float) -> float:
+def env_float(name: str, default: float, *, allow_zero: bool = False) -> float:
     try:
         value = float(os.environ.get(name, str(default)))
-        return value if value > 0 else default
+        return value if value > 0 or (allow_zero and value == 0) else default
     except ValueError:
         return default
 
@@ -1831,13 +1831,10 @@ def model_parallel_capacity(model: str) -> int:
 POOL_IDLE_TIMEOUT = env_float("OLLAMA_UNIFY_POOL_IDLE_TIMEOUT", 300.0)
 POOL_READY_TIMEOUT = env_float("OLLAMA_UNIFY_POOL_READY_TIMEOUT", 30.0)
 POOL_LOAD_TIMEOUT = env_float("OLLAMA_UNIFY_POOL_LOAD_TIMEOUT", DRAIN_TIMEOUT)
-# An admitted request is a renewable lease, not an unbounded counter. Backend
-# headers and response chunks renew the activity deadline. If the caller goes
-# away, non-replayable work is cancelled immediately; logical work gets a
-# short absolute window in which to finish and enter the replay cache.
-REQUEST_ACTIVITY_TTL = max(
-    0.1, env_float("OLLAMA_UNIFY_REQUEST_ACTIVITY_TTL", DRAIN_TIMEOUT)
-)
+# Backend progress renews an optional inactivity deadline. Zero allows a
+# healthy transport to stay open through an arbitrarily long prefill.
+_request_activity_ttl = env_float("OLLAMA_UNIFY_REQUEST_ACTIVITY_TTL", DRAIN_TIMEOUT, allow_zero=True)
+REQUEST_ACTIVITY_TTL = max(0.1, _request_activity_ttl) if _request_activity_ttl else 0.0
 REQUEST_DETACHED_TTL = max(
     0.1, env_float("OLLAMA_UNIFY_REQUEST_DETACHED_TTL", 30.0)
 )
@@ -3322,7 +3319,8 @@ def discovery_document() -> dict[str, Any]:
                     "sigterm_only" if BACKEND_TYPE == "cuda" else "sigterm_then_sigkill"
                 ),
                 "renewal_events": ["backend_connected", "response_headers", "response_chunk"],
-                "non_logical_disconnect": "cancel_immediately",
+                "non_logical_disconnect": "drain_managed_response",
+                "managed_disconnect_drain_seconds": REQUEST_ACTIVITY_TTL,
                 "logical_disconnect": "renewable_completion_window",
             },
             "model_overhead_percent": POOL_MODEL_OVERHEAD_PERCENT,
@@ -4591,6 +4589,13 @@ class ActiveRequest:
     # complete fixed-length body can race the handler's completion commit and
     # incorrectly retire a healthy lane.
     terminal_lock: Any = field(default_factory=threading.RLock, repr=False)
+
+    def backend_deadline(self, now: float) -> float:
+        if self.detached_at is not None and self.logical_request_id:
+            return self.detached_at + REQUEST_DETACHED_TTL
+        if not REQUEST_ACTIVITY_TTL:
+            return math.inf
+        return (self.detached_at if self.detached_at is not None else now) + REQUEST_ACTIVITY_TTL
 
 
 @dataclass(frozen=True)
@@ -8328,7 +8333,7 @@ class Broker:
             logical_request_id=logical_request_id,
             admitted_at=now,
             last_activity_at=now,
-            expires_at=now + REQUEST_ACTIVITY_TTL,
+            expires_at=now + (REQUEST_ACTIVITY_TTL or math.inf),
         )
         lane.in_flight += 1
         lane.last_used = time.time()
@@ -8411,16 +8416,7 @@ class Broker:
             active.phase = "backend_connecting"
             now = time.monotonic()
             active.last_activity_at = now
-            active.expires_at = (
-                active.detached_at + REQUEST_DETACHED_TTL
-                if active.detached_at is not None
-                else now + REQUEST_ACTIVITY_TTL
-            )
-            if (
-                active.detached_at is not None
-                and not active.logical_request_id
-            ):
-                active.expires_at = now
+            active.expires_at = active.backend_deadline(now)
             self.cv.notify_all()
             return True
 
@@ -8434,11 +8430,7 @@ class Broker:
             now = time.monotonic()
             active.phase = phase
             active.last_activity_at = now
-            active.expires_at = (
-                active.detached_at + REQUEST_DETACHED_TTL
-                if active.detached_at is not None
-                else now + REQUEST_ACTIVITY_TTL
-            )
+            active.expires_at = active.backend_deadline(now)
             self.request_activity_renewed_total += 1
             self.cv.notify_all()
             return True
@@ -8466,7 +8458,7 @@ class Broker:
         active.cancel_reason = reason
         active.phase = "cancelling"
         active.expires_at = now + REQUEST_CANCEL_GRACE
-        if active.lane.kind == "managed":
+        if active.lane.kind == "managed" and active.backend_started:
             # Stop admitting fresh work to a lane whose backend termination is
             # not yet proven, even when that lane allows parallel requests.
             active.lane.retiring = True
@@ -8482,37 +8474,37 @@ class Broker:
         self.cv.notify_all()
         return True
 
-    def request_client_detached(self, admission: Admission) -> None:
+    def request_client_detached(self, admission: Admission) -> bool:
+        """Record downstream loss and return whether the relay can drain upstream."""
         cancel = None
+        drain = False
         with self.cv:
             active = self._owned_active_request_locked(admission)
         if active is None:
-            return
+            return False
         with active.terminal_lock:
             with self.cv:
-                current = self.active_request_records.get(
-                    admission.request_id
-                )
-                if (
-                    current is not active
-                    or active.detached_at is not None
-                    or active.backend_completed
-                ):
-                    return
+                if (self.active_request_records.get(admission.request_id) is not active
+                        or active.cancel_requested_at is not None):
+                    return False
+                if active.backend_completed:
+                    return True
+                drain = bool(active.logical_request_id or (
+                    active.lane.kind == "managed" and active.backend_started))
+                if active.detached_at is not None:
+                    return drain
                 now = time.monotonic()
                 active.detached_at = now
                 active.phase = "detached"
                 self.request_disconnected_total += 1
-                if active.logical_request_id:
-                    active.expires_at = now + REQUEST_DETACHED_TTL
-                else:
-                    if self._mark_active_cancelling_locked(
-                        active, "client_disconnected", expired=False
-                    ):
-                        cancel = active
+                if drain:
+                    active.expires_at = active.backend_deadline(now)
+                elif self._mark_active_cancelling_locked(active, "client_disconnected", expired=False):
+                    cancel = active
                 self.cv.notify_all()
         if cancel is not None:
             self._cancel_backend_transport(cancel)
+        return drain
 
     def active_request_terminal_lock(
         self, admission: Admission,
@@ -8617,6 +8609,7 @@ class Broker:
             ),
             "activity_ttl_seconds": REQUEST_ACTIVITY_TTL,
             "detached_ttl_seconds": REQUEST_DETACHED_TTL,
+            "managed_disconnect_drain_seconds": REQUEST_ACTIVITY_TTL,
             "cancel_grace_seconds": REQUEST_CANCEL_GRACE,
             "lane_stop_attempt_ttl_seconds": LANE_STOP_ATTEMPT_TTL,
             "cancel_process_policy": (
@@ -8687,6 +8680,7 @@ class Broker:
             not lane_requests
             or lane.kind != "managed"
             or lane.process is None
+            or not any(active.backend_started for active in lane_requests)
             or any(active.cancel_requested_at is None for active in lane_requests)
             or any(active.lane_stop_started for active in lane_requests)
         ):
@@ -8777,7 +8771,8 @@ class Broker:
                         break
                     deadline = min(
                         (active.expires_at
-                         for active in self.active_request_records.values()),
+                         for active in self.active_request_records.values()
+                         if math.isfinite(active.expires_at)),
                         default=None,
                     )
                     self.cv.wait(
@@ -8813,11 +8808,7 @@ class Broker:
                         continue
                     if active.cancel_requested_at is None:
                         if active.detached_at is not None:
-                            reason = (
-                                "detached_request_expired"
-                                if active.logical_request_id
-                                else "client_disconnected"
-                            )
+                            reason = "detached_request_expired"
                         else:
                             reason = "backend_activity_timeout"
                         if self._mark_active_cancelling_locked(
@@ -8827,7 +8818,7 @@ class Broker:
                         ):
                             cancel.append(active)
                         continue
-                    if active.lane_stopped:
+                    if active.lane_stopped or not active.backend_started:
                         force_release.append(active)
                         continue
                     lane = active.lane
@@ -12090,7 +12081,9 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         watcher_stop_writer = None
         client_watcher = None
         client_socket_timeout = self.connection.gettimeout()
-        io_timeout = min(REQUEST_ACTIVITY_TTL, METADATA_IO_TIMEOUT) if safe_metadata else REQUEST_ACTIVITY_TTL
+        io_timeout = REQUEST_ACTIVITY_TTL or None
+        if safe_metadata:
+            io_timeout = min(io_timeout or METADATA_IO_TIMEOUT, METADATA_IO_TIMEOUT)
         try:
             watcher_stop_reader, watcher_stop_writer = socket.socketpair()
             client_watcher = threading.Thread(
@@ -12099,7 +12092,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 daemon=True,
             )
             client_watcher.start()
-            self.connection.settimeout(io_timeout)
+            self.connection.settimeout(io_timeout or DRAIN_TIMEOUT)
             broker_control_headers = {
                 "x-ollama-unify-admission-wait-ms",
                 "x-ollama-unify-logical-request-id",
@@ -12119,17 +12112,19 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             ):
                 headers["Content-Type"] = content_type
             backend = http.client.HTTPConnection(
-                lane.host, lane.port, timeout=io_timeout
+                lane.host, lane.port, timeout=io_timeout or DRAIN_TIMEOUT
             )
             if not self.broker.request_backend_started(admission, backend):
                 raise ConnectionAbortedError(
                     "request was cancelled before backend connection"
                 )
             backend.connect()
-            if not self.broker.request_backend_connected(admission, backend.sock):
+            backend_socket = backend.sock
+            if not self.broker.request_backend_connected(admission, backend_socket):
                 raise ConnectionAbortedError(
                     "request was cancelled before backend dispatch"
                 )
+            backend_socket.settimeout(io_timeout)
             if openai_bridge is not None:
                 headers = {key: value for key, value in headers.items()
                            if key.lower() not in ("content-type", "accept", "accept-encoding")}
@@ -12197,8 +12192,8 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 response_started = True
             except OSError:
                 client_writable = False
-                self.broker.request_client_detached(admission)
-                if not admission.logical_request_id:
+                self.close_connection = True
+                if not self.broker.request_client_detached(admission):
                     raise ClientDisconnected(
                         "client disconnected before response headers"
                     )
@@ -12285,12 +12280,9 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                             self.wfile.write(chunk)
                             self.wfile.flush()
                         except OSError:
-                            # Continue draining the completed backend response.
-                            # A retry with the logical ID can then replay it
-                            # instead of launching duplicate generation.
                             client_writable = False
-                            self.broker.request_client_detached(admission)
-                            if not admission.logical_request_id:
+                            self.close_connection = True
+                            if not self.broker.request_client_detached(admission):
                                 raise ClientDisconnected(
                                     "client disconnected during response"
                                 )
@@ -12399,11 +12391,15 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             ("X-Ollama-Unify-Native-Bridge", "openai-chat"),
         ]
         reader = getattr(response, "read1", response.read)
+        client_writable = True
 
         def read_chunks():
             while True:
                 chunk = reader(65536)
                 if not chunk:
+                    if response.length not in (None, 0):
+                        self.broker.note_backend_failure(admission, "backend_incomplete_response")
+                        raise http.client.IncompleteRead(b"", response.length)
                     if not self.broker.request_backend_complete(admission):
                         raise ConnectionAbortedError("backend response ended after request cancellation")
                     return
@@ -12412,16 +12408,20 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 yield chunk
 
         def write(data: bytes) -> None:
-            if not data:
+            nonlocal client_writable
+            if not client_writable or not data:
                 return
             try:
                 self.wfile.write(data)
                 self.wfile.flush()
             except OSError as exc:
-                self.broker.request_client_detached(admission)
-                raise ClientDisconnected("client disconnected during response") from exc
+                client_writable = False
+                self.close_connection = True
+                if not self.broker.request_client_detached(admission):
+                    raise ClientDisconnected("client disconnected during response") from exc
 
         def start(status: int, content_type: str, length: int | None) -> None:
+            nonlocal client_writable
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
@@ -12435,9 +12435,12 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                     self.send_header("Content-Length", str(length))
                 self.end_headers()
             except OSError as exc:
-                self.broker.request_client_detached(admission)
-                raise ClientDisconnected("client disconnected before response headers") from exc
-            state["started"] = True
+                client_writable = False
+                self.close_connection = True
+                if not self.broker.request_client_detached(admission):
+                    raise ClientDisconnected("client disconnected before response headers") from exc
+            else:
+                state["started"] = True
 
         if response.status != 200 or not bridge.stream:
             data = b"".join(read_chunks())
@@ -12460,10 +12463,13 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         start(200, "text/event-stream", None)
         pending = b""
         for chunk in read_chunks():
+            if not client_writable:
+                continue
             pending += chunk
             *lines, pending = pending.split(b"\n")
             write(b"".join(bridge.stream_events(line) for line in lines))
-        write(bridge.stream_events(pending) + bridge.stream_end())
+        if client_writable:
+            write(bridge.stream_events(pending) + bridge.stream_end())
         return True
 
     do_GET = _handle

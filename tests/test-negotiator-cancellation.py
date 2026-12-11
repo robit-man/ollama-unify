@@ -104,12 +104,13 @@ class CancellationTests(unittest.TestCase):
         self.assertFalse(server.is_alive())
 
     def test_cancellation_before_connect_prevents_dispatch_binding(self):
-        broker, _, active, admission = self.request()
+        broker, lane, active, admission = self.request()
         with broker.cv:
             broker._mark_active_cancelling_locked(active, 'client_disconnected', expired=False)
         sock = mock.Mock()
         self.assertFalse(broker.request_backend_connected(admission, sock))
         self.assertIsNone(active.backend_socket)
+        self.assertFalse(lane.retiring)
 
     def test_graceful_timeout_does_not_kill(self):
         with mock.patch.object(n.os, 'killpg') as kill:
@@ -127,7 +128,8 @@ class CancellationTests(unittest.TestCase):
         kill.assert_called_once_with(process.pid, signal.SIGTERM)
 
     def test_cuda_cancel_retains_exact_reservation_on_graceful_failure(self):
-        broker, lane, active, _ = self.request()
+        broker, lane, active, admission = self.request()
+        self.assertTrue(broker.request_backend_started(admission, mock.Mock()))
         with broker.cv:
             broker._mark_active_cancelling_locked(active, 'client_disconnected', expired=False)
             active.lane_stop_started = True

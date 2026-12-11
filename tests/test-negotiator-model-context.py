@@ -1268,6 +1268,61 @@ class ModelContextIntegrationTests(unittest.TestCase):
                 self.assertEqual(code, 400, result)
                 self.assertEqual(result['reason_code'], 'openai_bridge_unsupported_control')
 
+    def test_disconnected_chat_drains_and_keeps_the_shared_runner(self):
+        p = self.pool
+        with mock.patch.dict(os.environ, {'OLLAMA_UNIFY_CONTEXT_HARD_LIMIT': '32768'}):
+            with p.PoolHarness(HELPER, FIXTURE_BIN, max_servers=1, instance_parallel=2,
+                               auto_model_context=True, model_info=INKLING_INFO,
+                               request_activity_ttl=0, request_cancel_grace=0.1) as case:
+                lifecycle = case.status()['parallel_pool']['request_lifecycle']
+                self.assertEqual(lifecycle['activity_ttl_seconds'], 0)
+                self.assertEqual(lifecycle['managed_disconnect_drain_seconds'], 0)
+                code, capacity, _ = case.capacity(p.MODEL, parallel=2)
+                self.assertEqual(code, 200, capacity)
+                lane, = capacity['lanes']
+                for path in ('/api/chat', '/v1/chat/completions'):
+                    with self.subTest(path=path):
+                        is_bridge = path == '/v1/chat/completions'
+                        options = dict(stream=True, mock_stream=True, mock_stream_count=5,
+                                       mock_stream_interval=0.25, mock_message={},
+                                       messages=[{'role': 'user', 'content': 'test'}]) if is_bridge else {}
+                        with p.open_abandonable_chat(case.proxy_port, p.MODEL, path,
+                                                     delay=0 if is_bridge else 1.2,
+                                                     path=path, **options) as abandoned:
+                            if is_bridge:
+                                received = b''
+                                while b'data: ' not in received:
+                                    chunk = abandoned.recv(4096)
+                                    self.assertTrue(chunk, received)
+                                    received += chunk
+                                self.assertIn(b'X-Ollama-Unify-Native-Bridge: openai-chat', received)
+                            else:
+                                p.wait_until(lambda: any(event.get('request_id') == path
+                                             for event in p.request_events(case.event_log)),
+                                             'native request to reach the backend')
+                            p.reset_connection(abandoned)
+                        status = p.wait_until(lambda: (status if (status := case.status())['parallel_pool']
+                                              ['request_lifecycle']['detached'] else None),
+                                              'disconnected request to drain')
+                        self.assertEqual(p.managed_lanes(status)[0]['state'], 'ready')
+                        code, result, headers = p.chat(case.proxy_port, p.MODEL, 'follower-' + path)
+                        self.assertEqual(code, 200, result)
+                        self.assertEqual(headers['X-Ollama-Unify-Lane'], lane['id'])
+                        final = p.wait_until(lambda: (status if (status := case.status())['active_requests'] == 0
+                                             else None), 'disconnected request to finish draining')
+                        lifecycle = final['parallel_pool']['request_lifecycle']
+                        self.assertEqual(lifecycle['cancelled_total'], 0)
+                        self.assertEqual(lifecycle['forced_lane_stop_total'], 0)
+                        self.assertEqual([item['id'] for item in p.managed_lanes(final)], [lane['id']])
+                self.assertEqual(sum(event['kind'] == 'start' for event in p.events(case.event_log)), 1)
+
+                code, result, _ = p.chat(case.proxy_port, p.MODEL, 'backend-reset', mock_backend_reset=True)
+                self.assertEqual((code, result['reason_code']), (503, 'backend_transport_failed'))
+                final = p.wait_until(lambda: (status if (status := case.status())['active_requests'] == 0
+                                     else None), 'failed backend to release its slot')
+                self.assertFalse(p.managed_lanes(final))
+                self.assertEqual(final['parallel_pool']['request_lifecycle']['forced_lane_stop_total'], 1)
+
     def test_gpu_tetris_moves_an_idle_lane_instead_of_evicting_it(self):
         p = self.pool
         gib = 1024 ** 3

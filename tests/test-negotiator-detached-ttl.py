@@ -73,13 +73,54 @@ class DeadlineTests(unittest.TestCase):
         self.assertEqual(active.detached_at,100)
         self.assertEqual(active.expires_at,130)
         self.assertEqual(self.b.request_disconnected_total,1)
-    def test_nonlogical_disconnect_still_cancels_immediately(self):
+    def test_nonlogical_disconnect_before_dispatch_cancels_without_retiring(self):
         active,a=self.request(logical='')
-        with self.at(100): self.b.request_client_detached(a)
+        with self.at(100): self.assertFalse(self.b.request_client_detached(a))
         self.assertEqual(self.cancelled,['own-case'])
         self.assertEqual(active.cancel_reason,'client_disconnected')
         self.assertEqual(active.cancel_requested_at,100)
         self.assertEqual(active.expires_at,105)
+        self.assertFalse(active.lane.retiring)
+
+    def test_managed_drain_stays_bounded_even_with_backend_progress(self):
+        active, admission = self.request(logical='')
+        with self.at(99):
+            self.assertTrue(self.b.request_backend_started(admission, object()))
+        with self.at(100):
+            self.assertTrue(self.b.request_client_detached(admission))
+        with self.at(109):
+            self.assertTrue(self.b.request_client_detached(admission))
+            self.assertTrue(self.b.renew_request_activity(admission, 'response_body'))
+        self.assertEqual(active.expires_at, 110)
+        self.assertFalse(active.lane.retiring)
+        self.assertEqual(self.cancelled, [])
+
+        def cancel(request):
+            self.cancelled.append(request.request_id)
+            self.b.stopping.set()
+
+        self.b._cancel_backend_transport = cancel
+        with self.at(111):
+            self.b.active_request_watchdog()
+        self.assertEqual(self.cancelled, ['own-case'])
+        self.assertEqual(active.cancel_reason, 'detached_request_expired')
+        self.assertTrue(active.lane.retiring)
+
+    def test_disabled_activity_deadline_leaves_managed_drains_open(self):
+        active, admission = self.request(logical='')
+        with patch.object(m, 'REQUEST_ACTIVITY_TTL', 0):
+            with self.at(100):
+                self.assertTrue(self.b.request_backend_started(admission, object()))
+                self.assertEqual(active.expires_at, m.math.inf)
+                self.assertTrue(self.b.request_client_detached(admission))
+            with self.at(10000):
+                self.assertTrue(self.b.renew_request_activity(admission, 'response_body'))
+                with patch.object(self.b.cv, 'wait', side_effect=lambda _: self.b.stopping.set()) as wait:
+                    self.b.active_request_watchdog()
+                wait.assert_called_once_with(None)
+                self.assertTrue(self.b.request_backend_complete(admission))
+        self.assertEqual(self.cancelled, [])
+        self.assertFalse(active.lane.retiring)
     def test_missing_or_cancelled_records_cannot_be_renewed(self):
         active,a=self.request(); active.cancel_requested_at=99
         with self.at(100):
@@ -138,7 +179,8 @@ class DeadlineTests(unittest.TestCase):
         self.assertEqual(lease.heartbeat_at,990.0)
         self.assertEqual(lease.expected_release_at,100.0)
     def test_scoped_stop_targets_only_named_managed_lane(self):
-        target=SimpleNamespace(kind='managed',lane_id='own-lane',in_flight=1,retiring=False,process=object())
+        target=m.Lane('own-lane', 'managed', '127.0.0.1', 1, 'GPU-fixture-1',
+                      'fixture:latest', 1, 4096, 1, 0, object())
         foreign=SimpleNamespace(kind='managed',lane_id='foreign-lane',in_flight=0,retiring=False)
         self.b.lanes={'own-lane':target,'foreign-lane':foreign}
         self.b._prune_dead_lanes_locked=lambda:None

@@ -347,18 +347,20 @@ def streaming_chat(
 
 
 def open_abandonable_chat(
-    port, model, request_id, logical_request_id=None, delay=0,
+    port, model, request_id, logical_request_id=None, delay=0, *,
+    path="/api/chat", **options,
 ):
     payload = json.dumps({
         "model": model,
         "stream": False,
         "mock_request_id": request_id,
         "mock_delay": delay,
+        **options,
     }).encode()
     connection = socket.create_connection(("127.0.0.1", port), timeout=2)
     connection.sendall(
-        b"POST /api/chat HTTP/1.1\r\n"
-        b"Host: 127.0.0.1\r\n"
+        f"POST {path} HTTP/1.1\r\n".encode()
+        + b"Host: 127.0.0.1\r\n"
         b"Content-Type: application/json\r\n"
         + f"Content-Length: {len(payload)}\r\n".encode()
         + (

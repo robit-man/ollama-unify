@@ -506,10 +506,15 @@ Every admitted backend call is also an exact, renewable lifecycle lease. The
 broker renews it when the backend connection is established, response headers
 arrive, and each response chunk arrives. A silent backend expires after
 `OLLAMA_UNIFY_REQUEST_ACTIVITY_TTL` (default: the broker drain timeout, 300
-seconds). A disconnected non-logical request is cancelled immediately. A
-logical request may continue for `OLLAMA_UNIFY_REQUEST_DETACHED_TTL` seconds
-(default 30), renewed by backend progress, so a quick completion remains
-replayable without allowing abandoned generation to live forever. Transport
+seconds). Set it to `0` to let inference and ordinary managed drains wait for
+the backend without a wall-clock deadline. Backend connection setup and
+metadata I/O still have their own timeouts. If a client disconnects after an
+ordinary request has reached a managed runner, the broker drains the backend response for up to the activity
+TTL measured from disconnect. That request still counts against its slot until
+completion, and other slots can keep serving. Disconnects before dispatch and
+ordinary disconnects on unmanaged backends cancel immediately. A logical
+request may continue for `OLLAMA_UNIFY_REQUEST_DETACHED_TTL` seconds from
+disconnect (default 30), so a quick completion remains replayable. Transport
 cancellation gets `OLLAMA_UNIFY_REQUEST_CANCEL_GRACE` seconds (default 5); a
 managed lane that still does not terminate receives a process-group SIGTERM
 before its reservation can be released. Automatic CUDA cancellation never
@@ -526,6 +531,8 @@ aggregate phases, ages, renewals, disconnects, expiries, cancellations, and
 forced lane stops—never prompts, fingerprints, or logical IDs.
 Stop diagnostics identify a busy transition, a specific safety guard, or a
 surviving process group, and discovery exposes `cancel_process_policy`.
+The [Freehand runner churn incident](docs/freehand-runner-churn.md) describes
+the cause and the verification for draining managed responses.
 This teardown policy does not certify GPU, PCIe or NVLink hardware stability.
 
 Operators can give an exact tagged model a soft ordered GPU preference through
