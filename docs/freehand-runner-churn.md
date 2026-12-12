@@ -67,3 +67,18 @@ abandoned generation. The installed breaker acts on an individual HTTP stream.
 
 The OpenAI chat bridge also reports an incomplete upstream stream as an error. A clean socket EOF without
 Ollama's done record cannot establish that the last generated sentence is complete.
+
+### Idle expiry during benchmark polling
+
+At 10:40 PM PST, the broker stopped lane-280 with reason `idle timeout` after 329 seconds idle.
+Freehand was running a benchmark poll in a shell and had no inference pending. The stop dropped the
+loaded weights and saved prompt cache. Turn-level keep-alive could not prevent the broker's separate
+five-minute lane idle timer.
+
+The host now uses a zero idle timeout for Qwen4 through `OLLAMA_UNIFY_POOL_IDLE_TIMEOUT_BY_MODEL`.
+This keeps its loaded lane through tool work and sleeps. The broker can still reclaim capacity when
+needed by an admitted workload or retire a lane on an explicit unload.
+
+This workstation keeps the Freehand admission and residency overrides in
+`/etc/ollama-unify/freehand-residency.env`, loaded by the broker's systemd drop-in. Keeping them outside
+the generated service environment preserves the overrides when the installer rewrites that file.

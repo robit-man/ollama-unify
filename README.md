@@ -458,6 +458,11 @@ never reuse an archived operation ID. Remove a movable declaration with
 
 ### Broker-owned parallel Ollama lanes
 
+The broker retires idle managed lanes after `OLLAMA_UNIFY_POOL_IDLE_TIMEOUT` (300 seconds by default).
+Set `OLLAMA_UNIFY_POOL_IDLE_TIMEOUT_BY_MODEL='{"model:tag":0}'` to keep selected lanes resident through idle
+periods, or use a positive integer for a different timeout in seconds. Explicit unloads, capacity-driven
+reclamation, and lease protection still apply. The broker's HTTP discovery endpoint reports the configured timeouts.
+
 Local clients that need concurrent model processes can ask the public broker to create capacity before starting their work:
 
 ```bash

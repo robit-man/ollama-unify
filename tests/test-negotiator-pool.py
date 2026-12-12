@@ -3199,6 +3199,23 @@ def test_ready_model_bypasses_blocked_other_model(helper, fixture_bin):
         assert final_queue["timed_out_total"] == 0
 
 
+def test_model_idle_policy_preserves_lane_until_explicit_stop(helper, fixture_bin):
+    with PoolHarness(helper, fixture_bin, max_servers=2, tags=[MODEL, OTHER_MODEL], idle_timeout=3, extra_env={
+        "OLLAMA_UNIFY_POOL_IDLE_TIMEOUT_BY_MODEL": json.dumps({MODEL: 0, OTHER_MODEL: 1}),
+    }) as harness:
+        assert harness.capacity(MODEL, gpu_uuids=["GPU-large-0"])[0] == 200
+        assert harness.capacity(OTHER_MODEL, gpu_uuids=["GPU-large-1"])[0] == 200
+        lane = next(lane for lane in managed_lanes(harness.status()) if lane["model"] == MODEL)
+        wait_until(lambda: not any(l["model"] == OTHER_MODEL for l in managed_lanes(harness.status())),
+                   "per-model idle timeout retires the other lane", timeout=6)
+        time.sleep(4)     # cross the default idle timeout and another reaper pass
+        assert [l["id"] for l in managed_lanes(harness.status())] == [lane["id"]]
+        assert chat(harness.proxy_port, MODEL, "resident-after-idle")[0] == 200
+        result = control_raw(harness.socket_path, {"action": "stop_lane", "lane_id": lane["id"]})
+        assert result["ok"], result
+        assert not managed_lanes(harness.status())
+
+
 def test_default_queue_can_outlast_the_drain_timeout(helper, fixture_bin):
     with PoolHarness(helper, fixture_bin, extra_env={
         "OLLAMA_UNIFY_DRAIN_TIMEOUT": "0.2",
@@ -3672,6 +3689,7 @@ def main():
     test_detached_logical_request_expires_without_inference(helper, fixture_bin)
     test_temporary_and_permanent_placement_failures(helper, fixture_bin)
     test_ready_model_bypasses_blocked_other_model(helper, fixture_bin)
+    test_model_idle_policy_preserves_lane_until_explicit_stop(helper, fixture_bin)
     test_default_queue_can_outlast_the_drain_timeout(helper, fixture_bin)
     test_detached_decode_releases_slot_without_replacing_lane(helper, fixture_bin)
     test_queued_disconnect_is_cancelled(helper, fixture_bin)

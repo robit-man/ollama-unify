@@ -1593,6 +1593,7 @@ MODEL_PROMPT_CACHE_RAM_MIB = model_integer_policy(
 MODEL_DEFAULT_NUM_PREDICT = model_integer_policy(
     "OLLAMA_UNIFY_DEFAULT_NUM_PREDICT_BY_MODEL", 1
 )
+MODEL_IDLE_TIMEOUT = model_integer_policy("OLLAMA_UNIFY_POOL_IDLE_TIMEOUT_BY_MODEL", 0)
 LEARNED_RESIDENCY_LOCK = threading.Lock()
 LEARNED_RESIDENCY: dict[str, dict[str, Any]] = {}
 MODEL_POLICY_PATH = Path(os.environ.get(
@@ -3346,6 +3347,7 @@ def discovery_document() -> dict[str, Any]:
             "private_port_end": POOL_PORT_START + max(32, POOL_MAX_SERVERS + 4) - 1,
             "instance_parallel": POOL_INSTANCE_PARALLEL,
             "idle_timeout_seconds": POOL_IDLE_TIMEOUT,
+            "idle_timeout_seconds_by_model": MODEL_IDLE_TIMEOUT,
             "load_timeout_seconds": POOL_LOAD_TIMEOUT,
             "request_lifecycle": {
                 "activity_ttl_seconds": REQUEST_ACTIVITY_TTL,
@@ -4317,6 +4319,10 @@ class Lane:
 
     def context_profile_matches(self) -> bool:
         return self.context_profile == effective_model_context_profile(self.model)
+
+    def idle_expired(self, now: float) -> bool:
+        timeout = MODEL_IDLE_TIMEOUT.get(self.model, POOL_IDLE_TIMEOUT)
+        return timeout > 0 and now - self.last_used > timeout
 
     @property
     def scope(self) -> tuple[str, ...]:
@@ -11229,11 +11235,14 @@ class Broker:
                         )
 
     def pool_reaper(self) -> None:
-        interval = max(1.0, min(30.0, POOL_IDLE_TIMEOUT / 3))
+        shortest_timeout = min(
+            timeout for timeout in (POOL_IDLE_TIMEOUT, *MODEL_IDLE_TIMEOUT.values()) if timeout > 0
+        )
+        interval = max(1.0, min(30.0, shortest_timeout / 3))
         while not self.stopping.wait(interval):
             if not self.transition.acquire(blocking=False):
                 continue
-            cutoff = time.time() - POOL_IDLE_TIMEOUT
+            now = time.time()
             try:
                 with self.cv:
                     blocked = self._unregistered_gpus_locked()
@@ -11241,7 +11250,7 @@ class Broker:
                              if lane.kind == "managed" and lane.in_flight == 0
                              and not lane.loading
                              and not set(lane.scope).intersection(blocked)
-                             and (lane.retiring or lane.last_used < cutoff)]
+                             and (lane.retiring or lane.idle_expired(now))]
                     for lane in lanes:
                         lane.retiring = True
                     if lanes:
