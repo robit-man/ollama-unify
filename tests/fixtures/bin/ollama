@@ -203,6 +203,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 }, separators=(",", ":")).encode() + b"\n"
                 for index in range(chunk_count)
             ]
+            progress = [
+                json.dumps({"prompt_progress": {"processed": i, "total": 10},
+                            "message": {"content": ""}, "done": False}).encode() + b"\n"
+                for i in range(int(payload.get("mock_prefill_frames") or 0))
+            ]
+            chunks = progress + chunks
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.send_header(

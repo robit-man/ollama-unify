@@ -45,3 +45,25 @@ At 12:08 AM PST, the original runner's cache evicted Freehand's saved prompt aga
 Freehand's local settings and the saved session now allow 900 seconds without response data at the next start or resume. The already running client loaded its earlier 300-second setting at startup.
 
 The first Freehand prefill on lane 247 evaluated 358,920 tokens once. After the running client timed out, the broker continued reading the original request. Its retry restored the saved prefix and evaluated four new tokens. At 12:24:16 AM, the live cache reached 8,334 MiB and still held Freehand's 358,993-token prefix. Freehand's next distinct turn evaluated only 309 of 359,302 prompt tokens in 0.89 seconds and completed in 51.9 seconds, most of which it spent in the queue.
+
+## Queue expiry and abandoned generation on December 11
+
+Freehand's call trace reported retryable HTTP 503 with reason code queue_admission_timeout. The broker's
+ordinary admission deadline reused the 300-second drain timer. Both slots were occupied and the queue grew
+past 20 requests, so timed-out clients kept rejoining the queue.
+
+One tracked request had already disconnected. Its native slot was approaching 245,000 generated tokens after
+roughly 96 minutes, with a backend prediction budget of 10,485,760. The installed Ollama runner derives that
+budget from ten times the resident context for open-ended generation. Disabling backend inactivity expiry
+had also removed the time bound for ordinary disconnected drains. This allowed an abandoned decode to hold
+a slot while the runner and the other slot remained functional.
+
+The host now waits indefinitely for connected admission. A verified managed Ollama transport can cancel
+ordinary detached requests when native output confirms decoding. Prefill progress alone leaves the request
+running. The host also sets 32,768 as the default for Qwen4 requests that omit a native prediction budget.
+Caller-supplied prediction options stay authoritative. Both hot reloads kept lane-280 and llama-server PID
+3592481, with 1,048,576 context tokens in each slot. The reloads reopened client connections and cleared the
+abandoned generation. The installed breaker acts on an individual HTTP stream.
+
+The OpenAI chat bridge also reports an incomplete upstream stream as an error. A clean socket EOF without
+Ollama's done record cannot establish that the last generated sentence is complete.

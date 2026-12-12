@@ -3199,6 +3199,62 @@ def test_ready_model_bypasses_blocked_other_model(helper, fixture_bin):
         assert final_queue["timed_out_total"] == 0
 
 
+def test_default_queue_can_outlast_the_drain_timeout(helper, fixture_bin):
+    with PoolHarness(helper, fixture_bin, extra_env={
+        "OLLAMA_UNIFY_DRAIN_TIMEOUT": "0.2",
+        "OLLAMA_UNIFY_POOL_ADMISSION_WAIT": "0",
+    }) as harness:
+        assert harness.capacity(MODEL)[0] == 200
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            active = executor.submit(chat, harness.proxy_port, MODEL, "first", mock_completion_gate=True)
+            wait_until(lambda: any(r.get("request_id") == "first" for r in
+                                   request_events(harness.event_log)), "first request")
+            bounded = chat(harness.proxy_port, MODEL, "bounded", admission_wait_ms=50)
+            assert bounded[0] == 503
+            assert bounded[1]["reason_code"] == "queue_admission_timeout"
+            pending = executor.submit(chat, harness.proxy_port, MODEL, "unbounded")
+            wait_until(lambda: queue_with_depth(harness, 1), "unbounded admission")
+            time.sleep(0.25)
+            assert not pending.done(), pending.result() if pending.done() else None
+            with open(harness.event_log + ".release", "w"):
+                pass
+            assert active.result(timeout=5)[0] == 200
+            assert pending.result(timeout=5)[0] == 200
+        q = harness.status()["parallel_pool"]["queue"]
+        assert q["admission_wait_seconds"] == 0
+        assert q["timed_out_total"] == 1 and q["depth"] == 0
+
+
+def test_detached_decode_releases_slot_without_replacing_lane(helper, fixture_bin):
+    with PoolHarness(helper, fixture_bin, request_activity_ttl=0, extra_env={
+        "OLLAMA_UNIFY_CANCEL_DETACHED_DECODE": "1",
+    }) as harness:
+        assert harness.capacity(MODEL)[0] == 200
+        before = managed_lanes(harness.status())[0]["id"]
+        abandoned = open_abandonable_chat(
+            harness.proxy_port, MODEL, "detached-decode", stream=True,
+            mock_stream=True, mock_message=True, mock_stream_count=40, mock_stream_interval=0.15,
+            mock_prefill_frames=3,
+        )
+        buf = b""
+        while b"prompt_progress" not in buf:
+            received = abandoned.recv(8192)
+            assert received
+            buf += received
+        reset_connection(abandoned)
+        wait_until(lambda: harness.status()["parallel_pool"]["request_lifecycle"]["detached"] == 1,
+                   "continue detached prefill")
+        assert harness.status()["active_requests"] == 1
+        wait_until(lambda: harness.status()["active_requests"] == 0, "cancel when decoding begins", timeout=3)
+        after = harness.status()
+        assert managed_lanes(after)[0]["id"] == before
+        lifecycle = after["parallel_pool"]["request_lifecycle"]
+        assert lifecycle["detached_decode_cancelled_total"] == 1
+        assert lifecycle["forced_lane_stop_total"] == 0
+        assert chat(harness.proxy_port, MODEL, "following-decode")[0] == 200
+        assert managed_lanes(harness.status())[0]["id"] == before
+
+
 def test_queued_disconnect_is_cancelled(helper, fixture_bin):
     with PoolHarness(helper, fixture_bin, max_servers=1) as harness:
         status, capacity, _ = harness.capacity(MODEL)
@@ -3616,6 +3672,8 @@ def main():
     test_detached_logical_request_expires_without_inference(helper, fixture_bin)
     test_temporary_and_permanent_placement_failures(helper, fixture_bin)
     test_ready_model_bypasses_blocked_other_model(helper, fixture_bin)
+    test_default_queue_can_outlast_the_drain_timeout(helper, fixture_bin)
+    test_detached_decode_releases_slot_without_replacing_lane(helper, fixture_bin)
     test_queued_disconnect_is_cancelled(helper, fixture_bin)
     test_embedding_model_uses_embedding_warmup(helper, fixture_bin)
     test_permanent_failure_does_not_block_fifo(helper, fixture_bin)

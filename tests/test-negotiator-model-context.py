@@ -876,6 +876,25 @@ class OpenAIChatBridgeTests(unittest.TestCase):
         self.assertEqual(chunks[-1]['choices'][0]['finish_reason'], 'tool_calls')
         self.assertEqual(bridge.stream_end(), b'')
 
+    def test_default_num_predict_preserves_explicit_budgets(self):
+        lane = mock.Mock(kind="managed", model="m:latest", context_profile=None)
+        lane.context_profile_matches.return_value = True
+        with mock.patch.dict(n.MODEL_DEFAULT_NUM_PREDICT, {"m:latest": 1024}):
+            for options, expected in (({}, 1024), ({"num_predict": -1}, -1), ({"num_predict": 8}, 8)):
+                result = n.Broker.prepare_managed_body(None, lane, "/api/chat", json.dumps({
+                    "model": "m:latest", "options": options,
+                }).encode())
+                self.assertEqual(json.loads(result)["options"]["num_predict"], expected)
+
+    def test_native_eof_cannot_complete_a_partial_answer(self):
+        bridge = n.OpenAIChatBridge({"model": "m", "stream": True})
+        partial = bridge.stream_events(b'{"message":{"content":"The final answer is only"},"done":false}')
+        self.assertIn(b"The final answer is only", partial)
+        end = bridge.stream_end()
+        self.assertIn(b'"code":"backend_incomplete_response"', end)
+        self.assertNotIn(b"[DONE]", end)
+        self.assertNotIn(b'"finish_reason":"stop"', end)
+
     def test_prefill_progress_is_forwarded_before_chat_deltas(self):
         native, meta = n.openai_chat_to_native({
             'model': 'm', 'stream': True, 'messages': [], 'return_progress': True,

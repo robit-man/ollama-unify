@@ -1590,6 +1590,9 @@ MODEL_RESIDENCY_MARGIN_PERCENT = model_integer_policy(
 MODEL_PROMPT_CACHE_RAM_MIB = model_integer_policy(
     "OLLAMA_UNIFY_PROMPT_CACHE_RAM_MIB_BY_MODEL", 1
 )
+MODEL_DEFAULT_NUM_PREDICT = model_integer_policy(
+    "OLLAMA_UNIFY_DEFAULT_NUM_PREDICT_BY_MODEL", 1
+)
 LEARNED_RESIDENCY_LOCK = threading.Lock()
 LEARNED_RESIDENCY: dict[str, dict[str, Any]] = {}
 MODEL_POLICY_PATH = Path(os.environ.get(
@@ -1850,10 +1853,14 @@ def model_parallel_capacity(model: str) -> int:
 POOL_IDLE_TIMEOUT = env_float("OLLAMA_UNIFY_POOL_IDLE_TIMEOUT", 300.0)
 POOL_READY_TIMEOUT = env_float("OLLAMA_UNIFY_POOL_READY_TIMEOUT", 30.0)
 POOL_LOAD_TIMEOUT = env_float("OLLAMA_UNIFY_POOL_LOAD_TIMEOUT", DRAIN_TIMEOUT)
+POOL_ADMISSION_WAIT = env_float("OLLAMA_UNIFY_POOL_ADMISSION_WAIT", DRAIN_TIMEOUT, allow_zero=True)
 # Backend progress renews an optional inactivity deadline. Zero allows a
 # healthy transport to stay open through an arbitrarily long prefill.
 _request_activity_ttl = env_float("OLLAMA_UNIFY_REQUEST_ACTIVITY_TTL", DRAIN_TIMEOUT, allow_zero=True)
 REQUEST_ACTIVITY_TTL = max(0.1, _request_activity_ttl) if _request_activity_ttl else 0.0
+# Enable only for Ollama transports whose HTTP disconnect cancels that request
+# without taking down other slots in the runner.
+CANCEL_DETACHED_DECODE = os.environ.get("OLLAMA_UNIFY_CANCEL_DETACHED_DECODE") == "1"
 REQUEST_DETACHED_TTL = max(
     0.1, env_float("OLLAMA_UNIFY_REQUEST_DETACHED_TTL", 30.0)
 )
@@ -2534,11 +2541,12 @@ class OpenAIChatBridge:
         return events
 
     def stream_end(self) -> bytes:
-        """Terminate a stream whose backend ended without a done record."""
+        """End an upstream EOF without claiming the model reached its stop condition."""
         if self.finished:
             return b""
         self.finished = True
-        return self._chunk({}, "stop") + b"data: [DONE]\n\n"
+        return self._event({"error": {"code": "backend_incomplete_response", "type": "api_error",
+                                      "message": "Ollama ended the stream before its final done record."}})
 
 
 def backend_json_at(host: str, port: int, method: str, path: str,
@@ -4731,6 +4739,7 @@ class Broker:
         self.queue_peak = 0
         self.request_activity_renewed_total = 0
         self.request_disconnected_total = 0
+        self.detached_decode_cancelled_total = 0
         self.request_expired_total = 0
         self.request_cancelled_total = 0
         self.request_forced_lane_stop_total = 0
@@ -6092,6 +6101,7 @@ class Broker:
         result: dict[str, Any] = {
             "depth": len(self.waiters),
             "limit": POOL_MAX_QUEUE,
+            "admission_wait_seconds": POOL_ADMISSION_WAIT,
             "peak": self.queue_peak,
             "oldest_wait_ms": max(
                 (max(0, int((now - item.enqueued_at) * 1000))
@@ -8537,6 +8547,21 @@ class Broker:
             self._cancel_backend_transport(cancel)
         return drain
 
+    def cancel_abandoned_decode(self, admission: Admission) -> bool:
+        """Cancel one ordinary managed stream once its detached prefill is complete."""
+        with self.cv:
+            active = self._owned_active_request_locked(admission)
+            if (active is None or active.detached_at is None or active.logical_request_id
+                    or active.lane.kind != "managed" or not active.backend_started
+                    or active.backend_completed or active.cancel_requested_at is not None):
+                return False
+            self.detached_decode_cancelled_total += 1
+        # The supported Ollama wrapper cancels the exact native request when
+        # this HTTP connection closes. Its own slot semaphore still protects
+        # the runner while the cancellation propagates.
+        self._cancel_backend_transport(active)
+        return True
+
     def active_request_terminal_lock(
         self, admission: Admission,
     ) -> Any | None:
@@ -8648,6 +8673,8 @@ class Broker:
             ),
             "activity_renewed_total": self.request_activity_renewed_total,
             "disconnected_total": self.request_disconnected_total,
+            "cancel_detached_decode": CANCEL_DETACHED_DECODE,
+            "detached_decode_cancelled_total": self.detached_decode_cancelled_total,
             "expired_total": self.request_expired_total,
             "cancelled_total": self.request_cancelled_total,
             "forced_lane_stop_total": self.request_forced_lane_stop_total,
@@ -8980,8 +9007,10 @@ class Broker:
                 )
         enqueued_at = time.monotonic()
         wait_seconds = DRAIN_TIMEOUT
+        if routable and model and POOL_ENABLED and not metadata_only:
+            wait_seconds = POOL_ADMISSION_WAIT or math.inf
         if admission_wait is not None:
-            wait_seconds = max(0.1, min(DRAIN_TIMEOUT, admission_wait))
+            wait_seconds = max(0.1, min(wait_seconds, DRAIN_TIMEOUT, admission_wait))
         if metadata_only:
             wait_seconds = min(wait_seconds, METADATA_ADMISSION_WAIT)
         deadline = enqueued_at + wait_seconds
@@ -9708,6 +9737,12 @@ class Broker:
                                              "invalid_model_options")
             options["num_ctx"] = prepared_context
             pin_model_graph_options(lane.model, options)
+        if path in ("/api/chat", "/api/generate") and lane.model in MODEL_DEFAULT_NUM_PREDICT:
+            options = payload.get("options")
+            if options is None:
+                options = payload["options"] = {}
+            if isinstance(options, dict):
+                options.setdefault("num_predict", MODEL_DEFAULT_NUM_PREDICT[lane.model])
         if payload.get("keep_alive") == 0:
             self._require_safe_gpu_transition(lane.protected_scope, lane.lane_id)
             # Do not leave an empty backend that can reload implicitly on its
@@ -11425,6 +11460,35 @@ class Broker:
             LOG.error("broker shutdown retained live lane reservations: %s", exc)
 
 
+class NativeDecodeBoundary:
+    """Recognize native NDJSON generation without mistaking prefill progress for text."""
+
+    def __init__(self) -> None:
+        self.pending = b""
+        self.decoding = False
+
+    def feed(self, chunk: bytes) -> bool:
+        if self.decoding:
+            return True
+        *lines, self.pending = (self.pending + chunk).split(b"\n")
+        if len(self.pending) > 1024 * 1024:
+            self.pending = b""
+        for line in lines:
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(item, dict):
+                continue
+            message = item.get("message")
+            data = message if isinstance(message, dict) else item
+            if not item.get("done") and any(data.get(k) for k in ("response", "content", "thinking", "tool_calls")):
+                self.decoding = True
+                self.pending = b""
+                return True
+        return False
+
+
 class ProxyHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     broker: Broker
@@ -12277,6 +12341,9 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 and not 100 <= response.status < 200
             )
             reader = getattr(response, "read1", response.read)
+            decode = (NativeDecodeBoundary() if CANCEL_DETACHED_DECODE and not admission.logical_request_id
+                      and lane.kind == "managed" and path in ("/api/chat", "/api/generate")
+                      and "application/x-ndjson" in (response.getheader("Content-Type") or "").lower() else None)
             while True:
                 chunk = reader(65536)
                 if not chunk:
@@ -12302,6 +12369,8 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                     raise ConnectionAbortedError(
                         "request was cancelled during response"
                     )
+                if decode and decode.feed(chunk) and self.broker.cancel_abandoned_decode(admission):
+                    raise ClientDisconnected("detached generation cancelled")
                 response_body_bytes += len(chunk)
                 response_digest.update(chunk)
                 if declared_length >= 0 and response_body_bytes > declared_length:
@@ -12449,6 +12518,8 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         ]
         reader = getattr(response, "read1", response.read)
         client_writable = True
+        decode = (NativeDecodeBoundary() if CANCEL_DETACHED_DECODE and bridge.stream and response.status == 200
+                  and lane.kind == "managed" and not admission.logical_request_id else None)
 
         def read_chunks():
             while True:
@@ -12462,6 +12533,8 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                     return
                 if not self.broker.renew_request_activity(admission, "response_body"):
                     raise ConnectionAbortedError("request was cancelled during response")
+                if decode and decode.feed(chunk) and self.broker.cancel_abandoned_decode(admission):
+                    raise ClientDisconnected("detached generation cancelled")
                 yield chunk
 
         def write(data: bytes) -> None:
